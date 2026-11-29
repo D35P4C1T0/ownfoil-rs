@@ -156,6 +156,7 @@ impl Storage {
             if table_has_column(&conn, "files", "filepath")? {
                 backup_before_migration(&init_path)?;
             }
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
             initialize_schema(&mut conn)
         })
         .await??;
@@ -842,7 +843,9 @@ pub fn base_title_id(app_id: &str, kind: ContentKind) -> String {
 
 fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+    )?;
     Ok(conn)
 }
 
@@ -1060,7 +1063,12 @@ fn migrate_upstream_schema(conn: &mut Connection) -> Result<()> {
         FROM upstream_libraries;
 
         INSERT INTO titles (id, title_id, have_base, up_to_date, complete)
-        SELECT id, title_id, have_base, up_to_date, complete
+        SELECT
+            id,
+            title_id,
+            COALESCE(have_base, 0),
+            COALESCE(up_to_date, 0),
+            COALESCE(complete, 0)
         FROM upstream_titles
         WHERE title_id IS NOT NULL;
 
@@ -1074,17 +1082,18 @@ fn migrate_upstream_schema(conn: &mut Connection) -> Result<()> {
             f.id,
             f.library_id,
             CASE
-                WHEN instr(f.filepath, l.path) = 1
-                THEN ltrim(substr(f.filepath, length(l.path) + 1), '/')
+                WHEN f.filepath = l.path THEN f.filename
+                WHEN instr(f.filepath, rtrim(l.path, '/') || '/') = 1
+                THEN ltrim(substr(f.filepath, length(rtrim(l.path, '/')) + 1), '/')
                 ELSE f.filename
             END,
-            f.folder,
+            COALESCE(f.folder, ''),
             f.filename,
-            f.extension,
-            f.size,
-            f.compressed,
-            f.multicontent,
-            f.download_count,
+            COALESCE(f.extension, ''),
+            COALESCE(f.size, 0),
+            COALESCE(f.compressed, 0),
+            COALESCE(f.multicontent, 0),
+            COALESCE(f.download_count, 0),
             CASE
                 WHEN f.identified = 1 THEN 'identified'
                 WHEN f.identification_error IS NOT NULL THEN 'failed'
@@ -1093,9 +1102,9 @@ fn migrate_upstream_schema(conn: &mut Connection) -> Result<()> {
             NULL,
             f.identification_type,
             f.identification_error,
-            f.identification_attempts,
+            COALESCE(f.identification_attempts, 0),
             CAST(strftime('%s', f.last_attempt) AS INTEGER),
-            f.nb_content
+            COALESCE(f.nb_content, 0)
         FROM upstream_files f
         JOIN upstream_libraries l ON l.id = f.library_id;
 
@@ -1106,17 +1115,28 @@ fn migrate_upstream_schema(conn: &mut Connection) -> Result<()> {
             a.app_id,
             a.app_version,
             a.app_type,
-            a.owned
+            COALESCE(a.owned, 0)
         FROM upstream_apps a
-        JOIN upstream_titles t ON t.id = a.title_id;
+        JOIN upstream_titles t ON t.id = a.title_id
+        WHERE t.title_id IS NOT NULL;
 
-        INSERT INTO app_files (app_id, file_id)
-        SELECT app_id, file_id FROM upstream_app_files;
+        INSERT OR IGNORE INTO app_files (app_id, file_id)
+        SELECT DISTINCT af.app_id, af.file_id
+        FROM upstream_app_files af
+        JOIN apps a ON a.id = af.app_id
+        JOIN files f ON f.id = af.file_id;
 
         INSERT INTO users (
             id, username, password_hash, can_admin, can_upload, can_download, enabled
         )
-        SELECT id, user, password, admin_access, backup_access, shop_access, 1
+        SELECT
+            id,
+            user,
+            password,
+            COALESCE(admin_access, 0),
+            COALESCE(backup_access, 0),
+            COALESCE(shop_access, 0),
+            1
         FROM upstream_users;
 
         ",
@@ -1138,14 +1158,20 @@ fn migrate_upstream_schema(conn: &mut Connection) -> Result<()> {
         "added_at",
     ] {
         if table_has_column(&transaction, "upstream_files", column)? {
-            transaction.execute_batch(&format!("UPDATE files SET {column}=(SELECT {column} FROM upstream_files WHERE upstream_files.id=files.id)"))?;
+            let value_expr = if column == "organized" {
+                "COALESCE((SELECT organized FROM upstream_files WHERE upstream_files.id=files.id),0)"
+                    .to_string()
+            } else {
+                format!("(SELECT {column} FROM upstream_files WHERE upstream_files.id=files.id)")
+            };
+            transaction.execute_batch(&format!("UPDATE files SET {column}={value_expr}"))?;
         }
     }
     if migrate_tasks {
         transaction.execute_batch("INSERT INTO tasks(id,parent_id,task_name,status,completion_pct,input_json,output_json,exit_code,error_message,run_after,created_at,started_at,completed_at,worker_id) SELECT id,parent_id,task_name,status,COALESCE(completion_pct,0),input_json,output_json,exit_code,error_message,strftime('%Y-%m-%dT%H:%M:%fZ',run_after),strftime('%Y-%m-%dT%H:%M:%fZ',created_at),strftime('%Y-%m-%dT%H:%M:%fZ',started_at),strftime('%Y-%m-%dT%H:%M:%fZ',completed_at),worker_id FROM upstream_tasks; DROP TABLE upstream_tasks;")?;
     }
     if migrate_overrides {
-        let mut stmt=transaction.prepare("SELECT * FROM upstream_title_overrides ORDER BY CASE source WHEN 'custom' THEN 0 ELSE 1 END")?;
+        let mut stmt=transaction.prepare("SELECT * FROM upstream_title_overrides ORDER BY CASE source WHEN 'custom' THEN 1 ELSE 0 END")?;
         let columns = stmt.column_names().iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         let rows = stmt
             .query_map([], |row| {
@@ -1154,34 +1180,42 @@ fn migrate_upstream_schema(conn: &mut Connection) -> Result<()> {
                     if matches!(column.as_str(), "id" | "source") {
                         continue;
                     }
-                    if let Some(value) = row.get::<_, Option<String>>(index)? {
-                        let mut parts = column.split('_');
-                        let mut name = parts.next().unwrap_or_default().to_string();
-                        for part in parts {
-                            let mut chars = part.chars();
-                            if let Some(first) = chars.next() {
-                                name.extend(first.to_uppercase());
-                                name.extend(chars);
+                    let json_value = match row.get_ref(index)? {
+                        rusqlite::types::ValueRef::Null | rusqlite::types::ValueRef::Blob(_) => {
+                            continue;
+                        }
+                        rusqlite::types::ValueRef::Integer(n) => serde_json::json!(n),
+                        rusqlite::types::ValueRef::Real(n) => serde_json::json!(n),
+                        rusqlite::types::ValueRef::Text(bytes) => {
+                            let text = String::from_utf8_lossy(bytes).into_owned();
+                            if matches!(
+                                column.as_str(),
+                                "category"
+                                    | "rating_content"
+                                    | "regions"
+                                    | "languages"
+                                    | "screenshots"
+                                    | "ids"
+                            ) {
+                                serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+                            } else {
+                                text.into()
                             }
                         }
-                        if column == "nca_key" {
-                            name = "key".into();
+                    };
+                    let mut parts = column.split('_');
+                    let mut name = parts.next().unwrap_or_default().to_string();
+                    for part in parts {
+                        let mut chars = part.chars();
+                        if let Some(first) = chars.next() {
+                            name.extend(first.to_uppercase());
+                            name.extend(chars);
                         }
-                        let value = if matches!(
-                            column.as_str(),
-                            "category"
-                                | "rating_content"
-                                | "regions"
-                                | "languages"
-                                | "screenshots"
-                                | "ids"
-                        ) {
-                            serde_json::from_str(&value).unwrap_or(serde_json::Value::Null)
-                        } else {
-                            value.into()
-                        };
-                        record.insert(name, value);
                     }
+                    if column == "nca_key" {
+                        name = "key".into();
+                    }
+                    record.insert(name, json_value);
                 }
                 Ok((row.get::<_, String>("id")?, row.get::<_, String>("source")?, record))
             })?
@@ -1190,7 +1224,7 @@ fn migrate_upstream_schema(conn: &mut Connection) -> Result<()> {
             let table =
                 if source == "extract" { "extracted_title_overrides" } else { "title_overrides" };
             transaction.execute(
-                &format!("INSERT INTO {table}(title_id,record) VALUES(?1,?2)"),
+                &format!("INSERT OR REPLACE INTO {table}(title_id,record) VALUES(?1,?2)"),
                 params![id, serde_json::Value::Object(record).to_string()],
             )?;
         }
@@ -1517,15 +1551,17 @@ mod tests {
                 INSERT INTO apps VALUES (8, 7, '0100000000000000', '0', 'BASE', 1);
                 INSERT INTO app_files VALUES (8, 42);
                 INSERT INTO users VALUES (3, 'admin', '$scrypt$hash', 1, 1, 1);
+                ALTER TABLE files ADD COLUMN organized BOOLEAN;
                 ALTER TABLE files ADD COLUMN signature_valid BOOLEAN;
                 ALTER TABLE files ADD COLUMN hash_valid BOOLEAN;
                 ALTER TABLE files ADD COLUMN verified_at DATETIME;
-                UPDATE files SET signature_valid=1,hash_valid=1,verified_at='2026-09-15 10:00:00';
+                UPDATE files SET organized=NULL,signature_valid=1,hash_valid=1,verified_at='2026-09-15 10:00:00';
                 CREATE TABLE tasks (id INTEGER PRIMARY KEY,parent_id INTEGER,task_name TEXT,status TEXT,completion_pct INTEGER,input_json TEXT,input_hash TEXT,output_json TEXT,exit_code INTEGER,error_message TEXT,run_after DATETIME,created_at DATETIME,started_at DATETIME,completed_at DATETIME,worker_id INTEGER);
                 INSERT INTO tasks VALUES(9,NULL,'verify_file','pending',0,'{}','hash',NULL,NULL,NULL,'2026-09-16 10:00:00','2026-09-15 10:00:00',NULL,NULL,NULL);
-                CREATE TABLE title_overrides(id TEXT,source TEXT,name TEXT,languages TEXT,PRIMARY KEY(id,source));
-                INSERT INTO title_overrides VALUES('0100000000000000','extract','Extracted title','["en"]');
-                INSERT INTO title_overrides VALUES('0100000000000000','custom','Custom title',NULL);
+                CREATE TABLE title_overrides(id TEXT,source TEXT,name TEXT,languages TEXT,size INTEGER,rating REAL,PRIMARY KEY(id,source));
+                INSERT INTO title_overrides VALUES('0100000000000000','extract','Extracted title','["en"]',1024,4.5);
+                INSERT INTO title_overrides VALUES('0100000000000000','custom','Custom title',NULL,2048,5.0);
+                INSERT INTO title_overrides VALUES('0100000000000000','manual','Manual title',NULL,NULL,NULL);
                 "#,
             )?;
         }

@@ -84,6 +84,15 @@ fn organize_sync(
             continue;
         }
         destination = collision_destination(&source, destination);
+        if destination == source {
+            continue;
+        }
+        if !path_inside_root(root, &destination)? {
+            return Err(io_error(
+                &destination,
+                std::io::Error::other("organizer destination escapes library root"),
+            ));
+        }
         let journal = JournalEntry { source: source.clone(), destination: destination.clone() };
         write_atomic(&journal_path, &serde_json::to_vec_pretty(&journal)?)?;
         if let Some(parent) = destination.parent() {
@@ -130,11 +139,14 @@ fn destination_for(file: &ContentFile, settings: &LibraryManagementSettings) -> 
     let rendered = rendered
         .replace("{extension}", extension)
         .replace("{patchLevel}", &(file.version.unwrap_or(0) / 65_536).to_string());
-    let mut destination = PathBuf::from(rendered);
-    if destination.extension().is_none() && !extension.is_empty() {
-        destination.set_extension(extension);
-    }
-    Some(destination)
+    let has_ext = !extension.is_empty()
+        && rendered.rsplit_once('.').is_some_and(|(_, tail)| tail.eq_ignore_ascii_case(extension));
+    let rendered = if !extension.is_empty() && !has_ext {
+        format!("{rendered}.{extension}")
+    } else {
+        rendered
+    };
+    Some(PathBuf::from(rendered))
 }
 
 fn collision_destination(source: &Path, destination: PathBuf) -> PathBuf {
@@ -150,11 +162,25 @@ fn collision_destination(source: &Path, destination: PathBuf) -> PathBuf {
             |extension| format!("{stem}({counter}).{extension}"),
         );
         let candidate = parent.join(name);
-        if !candidate.exists() {
+        if !candidate.exists() || candidate == source {
             return candidate;
         }
     }
     unreachable!()
+}
+
+fn path_inside_root(root: &Path, path: &Path) -> Result<bool, OrganizerError> {
+    if path.components().any(|component| matches!(component, Component::ParentDir)) {
+        return Ok(false);
+    }
+    let canonical_root = std::fs::canonicalize(root).map_err(|source| io_error(root, source))?;
+    let Some(ancestor) = path.ancestors().find(|candidate| candidate.symlink_metadata().is_ok())
+    else {
+        return Ok(false);
+    };
+    let canonical_ancestor =
+        std::fs::canonicalize(ancestor).map_err(|source| io_error(ancestor, source))?;
+    Ok(canonical_ancestor.starts_with(&canonical_root))
 }
 
 fn recover_journal(root: &Path) -> Result<bool, OrganizerError> {
@@ -165,14 +191,29 @@ fn recover_journal(root: &Path) -> Result<bool, OrganizerError> {
     let entry: JournalEntry = serde_json::from_slice(
         &std::fs::read(&journal_path).map_err(|source| io_error(&journal_path, source))?,
     )?;
-    let inside_root = entry.source.starts_with(root) && entry.destination.starts_with(root);
+    let inside_root =
+        path_inside_root(root, &entry.source)? && path_inside_root(root, &entry.destination)?;
     if !inside_root {
         return Err(io_error(
             &journal_path,
             std::io::Error::other("organizer journal escapes library root"),
         ));
     }
-    let recovered = if entry.source.is_file() && !entry.destination.exists() {
+    let recovered = if entry.source.is_file() && entry.destination.is_file() {
+        let src_len = std::fs::metadata(&entry.source)
+            .map_err(|source| io_error(&entry.source, source))?
+            .len();
+        let dst_len = std::fs::metadata(&entry.destination)
+            .map_err(|source| io_error(&entry.destination, source))?
+            .len();
+        if dst_len != src_len {
+            std::fs::remove_file(&entry.destination)
+                .map_err(|source| io_error(&entry.destination, source))?;
+            true
+        } else {
+            false
+        }
+    } else if entry.source.is_file() && !entry.destination.exists() {
         if let Some(parent) = entry.destination.parent() {
             std::fs::create_dir_all(parent).map_err(|source| io_error(parent, source))?;
         }
@@ -225,16 +266,32 @@ fn safe_relative(path: &Path) -> bool {
 fn move_file(source: &Path, destination: &Path) -> Result<(), OrganizerError> {
     match std::fs::rename(source, destination) {
         Ok(()) => Ok(()),
-        Err(rename_error) if rename_error.raw_os_error() == Some(18) => {
-            std::fs::copy(source, destination).map_err(|source| io_error(destination, source))?;
-            let copied =
-                std::fs::metadata(destination).map_err(|source| io_error(destination, source))?;
-            let original = std::fs::metadata(source).map_err(|error| io_error(source, error))?;
-            if copied.len() != original.len() {
-                return Err(io_error(
-                    destination,
-                    std::io::Error::other("cross-device copy size mismatch"),
-                ));
+        Err(rename_error)
+            if rename_error.kind() == std::io::ErrorKind::CrossesDevices
+                || rename_error.raw_os_error() == Some(18) =>
+        {
+            let tmp =
+                destination.with_file_name(format!(".ownfoil-move-{}.tmp", uuid::Uuid::new_v4()));
+            let copy_result = (|| -> Result<(), OrganizerError> {
+                std::fs::copy(source, &tmp).map_err(|error| io_error(&tmp, error))?;
+                let copied_file =
+                    std::fs::File::open(&tmp).map_err(|error| io_error(&tmp, error))?;
+                copied_file.sync_all().map_err(|error| io_error(&tmp, error))?;
+                let copied = copied_file.metadata().map_err(|error| io_error(&tmp, error))?;
+                let original =
+                    std::fs::metadata(source).map_err(|error| io_error(source, error))?;
+                if copied.len() != original.len() {
+                    return Err(io_error(
+                        &tmp,
+                        std::io::Error::other("cross-device copy size mismatch"),
+                    ));
+                }
+                std::fs::rename(&tmp, destination).map_err(|error| io_error(destination, error))?;
+                Ok(())
+            })();
+            if let Err(error) = copy_result {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error);
             }
             std::fs::remove_file(source).map_err(|error| io_error(source, error))
         }
@@ -272,13 +329,88 @@ fn io_error(path: &Path, source: std::io::Error) -> OrganizerError {
 
 #[cfg(test)]
 mod tests {
-    use super::{safe_relative, sanitize};
+    use super::{JournalEntry, organize, preview, recover_journal, safe_relative, sanitize};
+    use crate::catalog::{ContentFile, ContentKind};
+    use crate::settings::LibraryManagementSettings;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn sanitizes_windows_names_and_rejects_escaping_templates() {
         assert_eq!(sanitize("CON", true), "_CON");
         assert_eq!(sanitize("A:B?", true), "A_B_");
-        assert!(safe_relative(std::path::Path::new("Game/Game.nsp")));
-        assert!(!safe_relative(std::path::Path::new("../outside.nsp")));
+        assert!(safe_relative(Path::new("Game/Game.nsp")));
+        assert!(!safe_relative(Path::new("../outside.nsp")));
+    }
+
+    #[test]
+    fn preserves_extension_when_title_contains_dots() {
+        let mut settings = LibraryManagementSettings::default();
+        settings.organizer.enabled = true;
+        let file = ContentFile {
+            id: 1,
+            library_root: PathBuf::from("/games"),
+            relative_path: PathBuf::from("Super Mario Bros. Wonder [010015100B514000][v0].nsp"),
+            name: "Super Mario Bros. Wonder [010015100B514000][v0].nsp".into(),
+            size: 100,
+            title_id: Some("010015100B514000".into()),
+            version: Some(0),
+            kind: ContentKind::Base,
+            identified_contents: Vec::new(),
+        };
+        let moves = preview(&[file], &settings);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(
+            moves[0].destination,
+            PathBuf::from(
+                "Super Mario Bros. Wonder/Super Mario Bros. Wonder [010015100B514000][v0].nsp"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_journal_rejects_parent_escape_and_cleans_truncated_copy() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("games");
+        std::fs::create_dir_all(&root)?;
+        let escape_journal = JournalEntry {
+            source: root.join("../outside.nsp"),
+            destination: root.join("dest.nsp"),
+        };
+        std::fs::write(
+            root.join(".ownfoil-organizer-journal.json"),
+            serde_json::to_vec(&escape_journal)?,
+        )?;
+        assert!(recover_journal(&root).is_err());
+
+        let src = root.join("orig.nsp");
+        let dst = root.join("copy.nsp");
+        std::fs::write(&src, b"full-game-data")?;
+        std::fs::write(&dst, b"half")?;
+        let partial_journal = JournalEntry { source: src.clone(), destination: dst.clone() };
+        std::fs::write(
+            root.join(".ownfoil-organizer-journal.json"),
+            serde_json::to_vec(&partial_journal)?,
+        )?;
+        assert!(recover_journal(&root)?);
+        assert!(src.is_file());
+        assert!(!dst.exists());
+
+        let mut settings = LibraryManagementSettings::default();
+        settings.organizer.enabled = true;
+        let file = ContentFile {
+            id: 1,
+            library_root: root.clone(),
+            relative_path: PathBuf::from("orig.nsp"),
+            name: "Dr. Mario [0100000000000000][v0].nsp".into(),
+            size: 14,
+            title_id: Some("0100000000000000".into()),
+            version: Some(0),
+            kind: ContentKind::Base,
+            identified_contents: Vec::new(),
+        };
+        assert!(organize(&root, &[file], &settings).await?);
+        assert!(root.join("Dr. Mario/Dr. Mario [0100000000000000][v0].nsp").is_file());
+        Ok(())
     }
 }

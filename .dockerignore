@@ -1,3 +1,14 @@
 .git
 target
 **/target
+.env
+auth.toml
+ownfoil-rs/auth.toml
+config
+data
+ownfoil
+CyberFoil
+AGENT.md
+dist
+cross
+cross.tar.gz

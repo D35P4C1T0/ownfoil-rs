@@ -1868,6 +1868,100 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn downloads_skip_gzip_compression_and_preserve_range_length() -> Result<()> {
+        let dir = tempdir()?;
+        let payload = vec![b'A'; 4096];
+        fs::write(dir.path().join("demo.nsp"), &payload).await?;
+        let state = test_app_state(
+            Catalog::from_files(vec![ContentFile {
+                id: 1,
+                library_root: dir.path().to_path_buf(),
+                relative_path: PathBuf::from("demo.nsp"),
+                name: "demo.nsp".into(),
+                size: payload.len() as u64,
+                title_id: Some("0100000000000000".into()),
+                version: Some(0),
+                kind: ContentKind::Base,
+                identified_contents: Vec::new(),
+            }]),
+            dir.path().to_path_buf(),
+            AuthSettings::from_users(vec![]),
+            SessionStore::new(24),
+        );
+        state.settings.write().await.shop.public = true;
+        let server = TestServer::new(router(state))?;
+
+        let full = server.get("/api/get_game/1").add_header("accept-encoding", "gzip").await;
+        full.assert_status_ok();
+        assert!(full.maybe_header("content-encoding").is_none());
+        assert_eq!(full.header("content-length"), "4096");
+        assert_eq!(full.as_bytes().len(), 4096);
+
+        let partial = server
+            .get("/api/get_game/1")
+            .add_header("accept-encoding", "gzip")
+            .add_header("range", "bytes=0-1023")
+            .await;
+        partial.assert_status(StatusCode::PARTIAL_CONTENT);
+        assert!(partial.maybe_header("content-encoding").is_none());
+        assert_eq!(partial.header("content-length"), "1024");
+        assert_eq!(partial.header("content-range"), "bytes 0-1023/4096");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tinfoil_only_mode_and_hauth_enforce_shop_locks() -> Result<()> {
+        let dir = tempdir()?;
+        let state = test_app_state(
+            Catalog::from_files(vec![]),
+            dir.path().to_path_buf(),
+            AuthSettings::from_users(vec![AuthUser {
+                username: "admin".into(),
+                password: "secret".into(),
+            }]),
+            SessionStore::new(24),
+        );
+        state.settings.write().await.shop.public = true;
+        state.shop.write().await.tinfoil_only_mode = true;
+        let server = TestServer::new(router(state.clone()))?;
+
+        // Browser / curl cannot bypass tinfoil_only_mode.
+        server.get("/").await.assert_status_forbidden();
+
+        // Host & Hauth are enforced even without X-Forwarded-Proto: https.
+        state.shop.write().await.tinfoil_only_mode = false;
+        {
+            let mut settings = state.settings.write().await;
+            settings.shop.host = "shop.example.com".into();
+            settings
+                .shop
+                .clients
+                .tinfoil
+                .hauth
+                .insert("shop.example.com".into(), "expected-hauth".into());
+        }
+        let mut req = server.get("/");
+        for (k, v) in [
+            ("Host", "shop.example.com"),
+            ("Theme", "0"),
+            ("Uid", "1"),
+            ("Version", "17"),
+            ("Revision", "0"),
+            ("Language", "en"),
+            ("Hauth", "wrong-hauth"),
+            ("Uauth", "u"),
+        ] {
+            req = req.add_header(k, v);
+        }
+        let resp = req.await;
+        resp.assert_status_ok();
+        assert!(
+            resp.json::<Value>()["error"].as_str().unwrap_or_default().contains("Incorrect Hauth")
+        );
+        Ok(())
+    }
+
     include!("native_tests.rs");
     include!("sphaira_parity_tests.rs");
 }

@@ -312,7 +312,7 @@ pub async fn cancel(storage: &Storage, id: i64) -> anyhow::Result<bool> {
 }
 
 pub async fn cancelled(storage: &Storage, id: i64) -> bool {
-    storage
+    match storage
         .with_connection(move |conn| {
             Ok(conn
                 .query_row("SELECT cancel_requested FROM tasks WHERE id=?1", [id], |r| {
@@ -322,7 +322,13 @@ pub async fn cancelled(storage: &Storage, id: i64) -> bool {
                 .unwrap_or(true))
         })
         .await
-        .unwrap_or(true)
+    {
+        Ok(cancelled) => cancelled,
+        Err(error) => {
+            tracing::warn!(task_id = id, %error, "transient error checking task cancellation");
+            false
+        }
+    }
 }
 
 pub async fn progress(storage: &Storage, id: i64, pct: i64) -> anyhow::Result<()> {
@@ -415,18 +421,35 @@ async fn worker(state: AppState, worker_id: usize) {
                 Ok(output) => (0, None, Some(output.to_string())),
                 Err(error) => (1, Some(error.to_string()), None),
             };
-            if let Err(error) = storage.with_connection(move |conn| {
-                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                if tx.execute("DELETE FROM tasks WHERE id=?1 AND cancel_requested=1",[id])? == 0 {
-                    tx.execute("UPDATE tasks SET status=?2,exit_code=?3,error_message=?4,output_json=?5,completion_pct=CASE WHEN ?3=0 THEN 100 ELSE completion_pct END,completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND status='running'",params![id,if code==0 {"completed"} else {"failed"},code,error,output])?;
-                    tx.execute("UPDATE tasks SET status='pending',completion_pct=0,exit_code=NULL,error_message=NULL,output_json=NULL,started_at=NULL,completed_at=NULL,worker_id=NULL,rerun_requested=0 WHERE id=?1 AND status IN ('completed','failed') AND rerun_requested=1 AND cancel_requested=0", [id])?;
+            for attempt in 0..5_u32 {
+                let finish_error = error.clone();
+                let finish_output = output.clone();
+                let finish = storage.with_connection(move |conn| {
+                    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    if tx.execute("DELETE FROM tasks WHERE id=?1 AND cancel_requested=1",[id])? == 0 {
+                        tx.execute("UPDATE tasks SET status=?2,exit_code=?3,error_message=?4,output_json=?5,completion_pct=CASE WHEN ?3=0 THEN 100 ELSE completion_pct END,completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND status='running'",params![id,if code==0 {"completed"} else {"failed"},code,finish_error,finish_output])?;
+                        tx.execute("UPDATE tasks SET status='pending',completion_pct=0,exit_code=NULL,error_message=NULL,output_json=NULL,started_at=NULL,completed_at=NULL,worker_id=NULL,rerun_requested=0 WHERE id=?1 AND status IN ('completed','failed') AND rerun_requested=1 AND cancel_requested=0", [id])?;
+                    }
+                    settle_parents(&tx)?;
+                    // Bound successful history; failures remain until explicitly dismissed.
+                    prune_history(&tx)?;
+                    tx.commit()?;
+                    Ok(())
+                }).await;
+                match finish {
+                    Ok(()) => break,
+                    Err(err) if attempt < 4 => {
+                        tracing::warn!(task_id = id, attempt, error = %err, "retrying task completion write");
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            100 * u64::from(attempt + 1),
+                        ))
+                        .await;
+                    }
+                    Err(err) => {
+                        tracing::error!(task_id = id, error = %err, "failed to finish task")
+                    }
                 }
-                settle_parents(&tx)?;
-                // Bound successful history; failures remain until explicitly dismissed.
-                prune_history(&tx)?;
-                tx.commit()?;
-                Ok(())
-            }).await { tracing::error!(%error,"failed to finish task"); }
+            }
         } else {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
@@ -1019,15 +1042,38 @@ async fn process_file(
                 bail!("Task cancelled");
             }
             std::fs::create_dir_all(parent)?;
-            std::fs::hard_link(&path, &destination)?;
+            let linked = match std::fs::hard_link(&path, &destination) {
+                Ok(()) => true,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Unsupported
+                            | std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::CrossesDevices
+                    ) =>
+                {
+                    if destination.try_exists()? {
+                        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+                    }
+                    std::fs::rename(&path, &destination)?;
+                    false
+                }
+                Err(error) => return Err(error.into()),
+            };
             file.relative_path = target.destination;
             file.name =
                 destination.file_name().context("Missing filename")?.to_string_lossy().into_owned();
             if let Err(error) = persist_file(storage, file.clone(), Some(pending.id)).await {
-                std::fs::remove_file(&destination)?;
+                if linked {
+                    let _ = std::fs::remove_file(&destination);
+                } else {
+                    let _ = std::fs::rename(&destination, &path);
+                }
                 return Err(error);
             }
-            std::fs::remove_file(&path)?;
+            if linked {
+                std::fs::remove_file(&path)?;
+            }
         }
         let file_id = pending.id;
         storage
@@ -1238,26 +1284,38 @@ async fn maintain(
         }
         let path = file.root.join(&file.path);
         let missing = !path.try_exists()?;
-        let outdated = if name == "remove_outdated_updates" {
-            let file_id = file.id;
-            storage.with_connection(move |conn| {
-                Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM files f JOIN app_files af ON af.file_id=f.id JOIN apps a ON a.id=af.app_id WHERE f.id=?1 AND f.identification_status='identified' AND f.multicontent=0 AND (SELECT COUNT(*) FROM app_files WHERE file_id=f.id)=1 AND a.app_type='UPDATE' AND EXISTS(SELECT 1 FROM apps newer JOIN app_files nf ON nf.app_id=newer.id JOIN files newer_file ON newer_file.id=nf.file_id WHERE newer.app_id=a.app_id AND CAST(newer.app_version AS INTEGER)>CAST(a.app_version AS INTEGER) AND newer_file.library_id=f.library_id))",[file_id],|r|r.get::<_,bool>(0))?)
-            }).await?
-        } else {
-            false
-        };
-        let outdated = if outdated && !missing {
+        let outdated = if name == "remove_outdated_updates" && !missing {
             let file_id = file.id;
             let replacements = storage.with_connection(move |conn| {
-                let mut stmt = conn.prepare("SELECT l.path,f.path FROM files f JOIN libraries l ON l.id=f.library_id JOIN app_files af ON af.file_id=f.id JOIN apps newer ON newer.id=af.app_id WHERE EXISTS(SELECT 1 FROM app_files old_af JOIN apps old ON old.id=old_af.app_id WHERE old_af.file_id=?1 AND old.app_id=newer.app_id AND CAST(newer.app_version AS INTEGER)>CAST(old.app_version AS INTEGER))")?;
-                let rows = stmt.query_map([file_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
+                let mut stmt = conn.prepare(
+                    "SELECT l.path, newer_file.path \
+                     FROM files f \
+                     JOIN app_files af ON af.file_id = f.id \
+                     JOIN apps a ON a.id = af.app_id \
+                     JOIN apps newer ON newer.app_id = a.app_id \
+                       AND CAST(newer.app_version AS INTEGER) > CAST(a.app_version AS INTEGER) \
+                     JOIN app_files nf ON nf.app_id = newer.id \
+                     JOIN files newer_file ON newer_file.id = nf.file_id \
+                     JOIN libraries l ON l.id = newer_file.library_id \
+                     WHERE f.id = ?1 \
+                       AND f.identification_status = 'identified' \
+                       AND f.multicontent = 0 \
+                       AND (SELECT COUNT(*) FROM app_files WHERE file_id = f.id) = 1 \
+                       AND a.app_type = 'UPDATE' \
+                       AND newer_file.library_id = f.library_id \
+                       AND newer_file.identification_status = 'identified' \
+                       AND (COALESCE(newer_file.hash_valid, 1) != 0 OR COALESCE(newer_file.hash_modified, 0) = 1)",
+                )?;
+                let rows = stmt
+                    .query_map([file_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
                 Ok(rows)
             }).await?;
             replacements
                 .into_iter()
                 .any(|(root, path)| std::path::Path::new(&root).join(path).is_file())
         } else {
-            outdated
+            false
         };
         if outdated && !missing {
             if cancelled(storage, id).await {
@@ -1935,6 +1993,45 @@ mod tests {
         assert_eq!(selected_files(storage, &json!({})).await?.len(), 4);
         assert_eq!(state.catalog.read().await.files().len(), 4);
         assert_eq!(drain(&state).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn outdated_cleanup_keeps_old_update_when_newer_is_corrupt_or_in_other_library()
+    -> anyhow::Result<()> {
+        let (dir, state) = test_state().await?;
+        let storage = state.storage.as_ref().context("missing storage")?;
+        let other_root = dir.path().join("other");
+        std::fs::create_dir_all(&other_root)?;
+        state.settings.write().await.library.paths.push(other_root.clone());
+
+        let old_path = state.library_root.join("Old [0100000000000800][v1].nsp");
+        let corrupt_new = state.library_root.join("Bad [0100000000000800][v2].nsp");
+        let other_new = other_root.join("Other [0100000000000800][v3].nsp");
+        std::fs::write(&old_path, b"good")?;
+        std::fs::write(&corrupt_new, b"corrupt")?;
+        std::fs::write(&other_new, b"other")?;
+
+        for (root, path) in [
+            (&state.library_root, &old_path),
+            (&state.library_root, &corrupt_new),
+            (&other_root, &other_new),
+        ] {
+            run_task(&state, "add_file", json!({"library_path":root,"filepath":path})).await?;
+        }
+        drain(&state).await?;
+        storage
+            .with_connection(|conn| {
+                conn.execute(
+                    "UPDATE files SET hash_valid=0,hash_modified=0 WHERE name LIKE 'Bad%'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await?;
+
+        run_task(&state, "remove_outdated_updates", json!({"title_id":"0100000000000000"})).await?;
+        assert!(old_path.is_file());
         Ok(())
     }
 

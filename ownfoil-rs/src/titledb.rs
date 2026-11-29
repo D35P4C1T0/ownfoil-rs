@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,6 +13,109 @@ use tokio::sync::{Mutex, broadcast};
 use tracing::{debug, error, info, warn};
 
 use crate::config::TitleDbConfig;
+
+const MAX_TITLEDB_BYTES: usize = 256 * 1024 * 1024;
+
+pub fn valid_region_or_language(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 8
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn is_disallowed_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_ipv4(v4, allow_loopback),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ipv4(mapped, allow_loopback);
+            }
+            is_disallowed_ipv6(v6, allow_loopback)
+        }
+    }
+}
+
+const fn is_disallowed_ipv4(ip: Ipv4Addr, allow_loopback: bool) -> bool {
+    if allow_loopback && ip.is_loopback() {
+        return false;
+    }
+    let [a, b, _, _] = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (a == 100 && b >= 64 && b <= 127)
+        || a == 0
+        || a >= 240
+}
+
+const fn is_disallowed_ipv6(ip: Ipv6Addr, allow_loopback: bool) -> bool {
+    if allow_loopback && ip.is_loopback() {
+        return false;
+    }
+    let first = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (first & 0xfe00) == 0xfc00
+        || (first & 0xffc0) == 0xfe80
+}
+
+#[cfg(test)]
+pub fn validate_public_url(raw: &str) -> anyhow::Result<reqwest::Url> {
+    validate_url_inner(raw, false)
+}
+
+pub(crate) fn validate_outbound_url(raw: &str) -> anyhow::Result<reqwest::Url> {
+    validate_url_inner(raw, cfg!(test))
+}
+
+fn validate_url_inner(raw: &str, allow_test_loopback: bool) -> anyhow::Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw).map_err(|_| anyhow::anyhow!("Invalid URL"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        anyhow::bail!("Unsupported URL scheme");
+    }
+    let host = url.host_str().ok_or_else(|| anyhow::anyhow!("URL missing host"))?;
+    let lower = host.to_ascii_lowercase();
+    if !allow_test_loopback
+        && (lower == "localhost"
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".local")
+            || lower.ends_with(".internal"))
+    {
+        anyhow::bail!("Disallowed private host");
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        if is_disallowed_ip(ip, allow_test_loopback) {
+            anyhow::bail!("Disallowed private or loopback IP");
+        }
+        return Ok(url);
+    }
+    if let Some(port) = url.port_or_known_default() {
+        if let Ok(addrs) = (host, port).to_socket_addrs() {
+            for addr in addrs {
+                if is_disallowed_ip(addr.ip(), allow_test_loopback) {
+                    anyhow::bail!("Host resolves to disallowed IP");
+                }
+            }
+        }
+    }
+    Ok(url)
+}
+
+pub(crate) fn safe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Too many redirects");
+        }
+        match validate_outbound_url(attempt.url().as_str()) {
+            Ok(_) => attempt.follow(),
+            Err(error) => attempt.error(error),
+        }
+    })
+}
 
 /// Per-title metadata from `TitleDB`.
 ///
@@ -473,6 +577,17 @@ impl TitleDb {
         title_count(&self.inner.lock().await.db)
     }
 
+    pub async fn catalogue_ids(&self) -> std::collections::HashSet<String> {
+        let guard = self.inner.lock().await;
+        let Ok(mut statement) = guard.db.prepare("SELECT id FROM titles") else {
+            return std::collections::HashSet::new();
+        };
+        let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) else {
+            return std::collections::HashSet::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
     /// Legacy caches contain names and artwork but no full metadata records.
     pub async fn needs_initial_refresh(&self) -> bool {
         self.inner
@@ -538,6 +653,14 @@ async fn do_refresh_without_lock(inner: &Mutex<TitleDbInner>) -> Result<(), Titl
     };
     if !enabled {
         return Ok(());
+    }
+    if !valid_region_or_language(&region) || !valid_region_or_language(&lang) {
+        return Err(TitleDbError::InvalidFormat);
+    }
+    if let Some(url) = &url_override {
+        if validate_outbound_url(url).is_err() {
+            return Err(TitleDbError::InvalidFormat);
+        }
     }
 
     send_progress(progress_tx.as_ref(), "[titledb] refresh starting");
@@ -752,9 +875,27 @@ async fn fetch_source(
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_mins(3))
+        .redirect(safe_redirect_policy())
         .user_agent("ownfoil-rs/1.0 (TitleDB metadata fetcher)")
         .build()
         .unwrap_or_default()
+}
+
+async fn read_response_bounded(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, TitleDbError> {
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(TitleDbError::InvalidFormat);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err(TitleDbError::InvalidFormat);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 const REMOTE_ZIP_BLOCK_SIZE: u64 = 8 * 1024 * 1024;
@@ -770,8 +911,10 @@ struct RemoteZipReader {
 
 impl RemoteZipReader {
     fn open(url: String) -> Result<Self, TitleDbError> {
+        validate_outbound_url(&url).map_err(|_| TitleDbError::InvalidFormat)?;
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_mins(3))
+            .redirect(safe_redirect_policy())
             .user_agent("ownfoil-rs/1.0 (TitleDB ranged ZIP reader)")
             .build()?;
         let response = client
@@ -790,14 +933,9 @@ impl RemoteZipReader {
             .and_then(|(_, total)| total.parse().ok())
             .ok_or(TitleDbError::InvalidFormat)?;
 
-        Ok(Self {
-            client,
-            url,
-            len,
-            position: 0,
-            cache_start: 0,
-            cache: response.bytes()?.to_vec(),
-        })
+        let mut first = Vec::new();
+        response.take(16).read_to_end(&mut first)?;
+        Ok(Self { client, url, len, position: 0, cache_start: 0, cache: first })
     }
 
     fn refill(&mut self) -> std::io::Result<()> {
@@ -813,7 +951,12 @@ impl RemoteZipReader {
         if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             return Err(std::io::Error::other("TitleDB server ignored byte range"));
         }
-        self.cache = response.bytes().map_err(std::io::Error::other)?.to_vec();
+        let mut cache = Vec::new();
+        response.take(REMOTE_ZIP_BLOCK_SIZE + 1).read_to_end(&mut cache)?;
+        if cache.len() as u64 > REMOTE_ZIP_BLOCK_SIZE {
+            return Err(std::io::Error::other("TitleDB remote block exceeded size limit"));
+        }
+        self.cache = cache;
         self.cache_start = start;
         Ok(())
     }
@@ -881,19 +1024,24 @@ fn fetch_ownfoil_zip_blocking(
     let alt_name = format!("{region}.{lang}.json");
 
     let has_titles = archive.by_name(&titles_name).is_ok();
-    let mut file = if has_titles {
+    let file = if has_titles {
         #[allow(clippy::unwrap_used)]
         archive.by_name(&titles_name).unwrap()
     } else {
         archive.by_name(&alt_name)?
     };
 
-    let mut buf = String::new();
-    std::io::Read::read_to_string(&mut file, &mut buf)?;
+    let mut raw = Vec::new();
+    file.take(MAX_TITLEDB_BYTES as u64 + 1).read_to_end(&mut raw)?;
+    if raw.len() > MAX_TITLEDB_BYTES {
+        return Err(TitleDbError::InvalidFormat);
+    }
+    let buf = String::from_utf8(raw)?;
     parse_titles_json(&buf)
 }
 
 async fn fetch_blawar_raw(url: &str) -> Result<Vec<(String, TitleInfo)>, TitleDbError> {
+    validate_outbound_url(url).map_err(|_| TitleDbError::InvalidFormat)?;
     let client = http_client();
     let resp = client.get(url).send().await.map_err(|e| {
         warn!(url = %url, error = %e, "titledb blawar: connection failed (DNS/network?)");
@@ -907,8 +1055,8 @@ async fn fetch_blawar_raw(url: &str) -> Result<Vec<(String, TitleInfo)>, TitleDb
         );
         TitleDbError::Http(e)
     })?;
-    let bytes = resp.bytes().await?;
-    let buf = String::from_utf8(bytes.to_vec())?;
+    let bytes = read_response_bounded(resp, MAX_TITLEDB_BYTES).await?;
+    let buf = String::from_utf8(bytes)?;
     parse_titles_json(&buf)
 }
 
@@ -958,13 +1106,19 @@ async fn fetch_artifacts_from_source(source: &Source) -> Result<TitleDbArtifacts
 }
 
 async fn fetch_zstd_text(url: &str) -> Result<Option<String>, TitleDbError> {
+    validate_outbound_url(url).map_err(|_| TitleDbError::InvalidFormat)?;
     let response = http_client().get(url).send().await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    let bytes = response.error_for_status()?.bytes().await?;
+    let bytes = read_response_bounded(response.error_for_status()?, MAX_TITLEDB_BYTES).await?;
     tokio::task::spawn_blocking(move || {
-        let decoded = zstd::stream::decode_all(bytes.as_ref())?;
+        let decoder = zstd::stream::Decoder::new(bytes.as_slice())?;
+        let mut decoded = Vec::new();
+        decoder.take(MAX_TITLEDB_BYTES as u64 + 1).read_to_end(&mut decoded)?;
+        if decoded.len() > MAX_TITLEDB_BYTES {
+            return Err(TitleDbError::InvalidFormat);
+        }
         Ok(Some(String::from_utf8(decoded)?))
     })
     .await
@@ -992,12 +1146,13 @@ async fn fetch_optional_text(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<Option<String>, TitleDbError> {
+    validate_outbound_url(url).map_err(|_| TitleDbError::InvalidFormat)?;
     let resp = client.get(url).send().await?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
     let resp = resp.error_for_status()?;
-    Ok(Some(String::from_utf8(resp.bytes().await?.to_vec())?))
+    Ok(Some(String::from_utf8(read_response_bounded(resp, MAX_TITLEDB_BYTES).await?)?))
 }
 
 async fn fetch_ownfoil_zip_artifacts(zip_url: &str) -> Result<TitleDbArtifacts, TitleDbError> {
@@ -1028,10 +1183,13 @@ fn read_zip_text_optional<R: std::io::Read + std::io::Seek>(
     name: &str,
 ) -> Result<Option<String>, TitleDbError> {
     match archive.by_name(name) {
-        Ok(mut file) => {
-            let mut buf = String::new();
-            std::io::Read::read_to_string(&mut file, &mut buf)?;
-            Ok(Some(buf))
+        Ok(file) => {
+            let mut raw = Vec::new();
+            file.take(MAX_TITLEDB_BYTES as u64 + 1).read_to_end(&mut raw)?;
+            if raw.len() > MAX_TITLEDB_BYTES {
+                return Err(TitleDbError::InvalidFormat);
+            }
+            Ok(Some(String::from_utf8(raw)?))
         }
         Err(zip::result::ZipError::FileNotFound) => Ok(None),
         Err(e) => Err(e.into()),
@@ -1381,7 +1539,9 @@ impl TitleVersionInfo {
 #[allow(dead_code)]
 impl TitleCnmtInfo {
     fn is_update_for(&self, base_title_id: &str) -> bool {
-        if self.base_title_id.as_deref() == Some(base_title_id) && self.has_type("update") {
+        if self.base_title_id.as_deref() == Some(base_title_id)
+            && (self.has_type("update") || self.has_type("patch"))
+        {
             return true;
         }
         let Some(update_id) = update_title_id(base_title_id) else {
@@ -1391,7 +1551,8 @@ impl TitleCnmtInfo {
     }
 
     fn is_dlc_for(&self, base_title_id: &str) -> bool {
-        self.base_title_id.as_deref() == Some(base_title_id) && self.has_type("add")
+        self.base_title_id.as_deref() == Some(base_title_id)
+            && (self.has_type("add") || self.has_type("dlc"))
     }
 
     fn has_type(&self, needle: &str) -> bool {
@@ -2053,5 +2214,48 @@ mod tests {
         db.set_extracted_overrides(vec![]).await?;
         assert!(db.lookup("0100000000001000").await.is_none());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn numeric_cnmt_dlc_type_130_is_returned_by_dlc_for_title() -> Result<(), TitleDbError> {
+        let cnmts = parse_cnmts_json(
+            r#"{
+                "0100000000011001": {
+                    "0": {
+                        "titleId": "0100000000011001",
+                        "titleType": 130,
+                        "otherApplicationId": "0100000000010000",
+                        "version": 0
+                    }
+                }
+            }"#,
+        )?;
+        let db =
+            TitleDb::from_artifacts(&TitleDbArtifacts { cnmts, ..TitleDbArtifacts::default() });
+        let dlcs = db.dlc_for_title("0100000000010000").await;
+        assert_eq!(dlcs.len(), 1);
+        assert_eq!(dlcs[0].title_id, "0100000000011001");
+        Ok(())
+    }
+
+    #[test]
+    fn validates_region_language_and_blocks_private_urls() {
+        assert!(valid_region_or_language("US"));
+        assert!(valid_region_or_language("zh-Hans"));
+        assert!(!valid_region_or_language("../../etc"));
+        assert!(!valid_region_or_language(""));
+
+        for blocked in [
+            "http://127.0.0.1:8465/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/admin",
+            "http://192.168.1.1/",
+            "http://[::1]/",
+            "http://localhost:8465/",
+            "file:///etc/passwd",
+        ] {
+            assert!(validate_public_url(blocked).is_err(), "expected {blocked} to be rejected");
+        }
+        assert!(validate_public_url("https://1.1.1.1/test.jpg").is_ok());
     }
 }

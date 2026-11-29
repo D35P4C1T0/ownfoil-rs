@@ -16,8 +16,137 @@ pub struct GraphData {
     pub can_admin: bool,
 }
 impl GraphData {
+    #[cfg(test)]
     pub async fn load(state: &AppState, can_admin: bool) -> anyhow::Result<Self> {
         Self::load_scoped(state, can_admin, false, None, true, true).await
+    }
+    pub async fn load_with_media(
+        state: &AppState,
+        can_admin: bool,
+        hydrate_media: bool,
+    ) -> anyhow::Result<Self> {
+        Self::load_scoped(state, can_admin, false, None, true, hydrate_media).await
+    }
+    /// Lightweight loader for queries that only access `stats`, `tasks`, `task`,
+    /// `workers`, or `libraries` (avoids parsing ~30k TitleDB JSON rows and media slots).
+    pub async fn load_admin_or_stats(
+        state: &AppState,
+        can_admin: bool,
+        need_stats: bool,
+        need_tasks: bool,
+        need_workers: bool,
+        need_libraries: bool,
+    ) -> anyhow::Result<Self> {
+        let Some(storage) = &state.storage else {
+            return Self::load_scoped(state, can_admin, false, None, true, false).await;
+        };
+        let mut data = Self { can_admin, ..Self::default() };
+        if need_tasks {
+            data.tasks = crate::tasks::list(storage).await?;
+        }
+        if need_workers {
+            data.workers = crate::tasks::workers(state).await?;
+        }
+        if need_libraries || need_stats {
+            for library in storage.list_libraries().await? {
+                data.libraries.push(json!({
+                    "id": library.id.to_string(),
+                    "path": library.path,
+                    "lastScan": library.last_scan.map(|n| n.to_string())
+                }));
+            }
+        }
+        if !need_stats {
+            return Ok(data);
+        }
+        let (apps, stored_files, stored_titles, override_ids) = storage
+            .with_connection(|conn| {
+                let mut stmt = conn.prepare("SELECT app_type, owned FROM apps")?;
+                let apps = stmt
+                    .query_map([], |r| {
+                        Ok(json!({
+                            "appType": r.get::<_, String>(0)?.to_ascii_uppercase(),
+                            "owned": r.get::<_, i64>(1)? == 1,
+                        }))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                let mut stmt = conn.prepare(
+                    "SELECT id, signature_valid, hash_valid, hash_modified FROM files",
+                )?;
+                let stored_files = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Option<i64>>(1)?.map(|v| v == 1),
+                            r.get::<_, Option<i64>>(2)?.map(|v| v == 1),
+                            r.get::<_, Option<i64>>(3)?.map(|v| v == 1),
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                let mut stmt = conn.prepare(
+                    "SELECT title_id, have_base, up_to_date, complete FROM titles",
+                )?;
+                let stored_titles = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)? == 1,
+                            r.get::<_, i64>(2)? == 1,
+                            r.get::<_, i64>(3)? == 1,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                let mut stmt = conn.prepare(
+                    "SELECT title_id FROM extracted_title_overrides UNION SELECT title_id FROM title_overrides",
+                )?;
+                let override_ids = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                Ok((apps, stored_files, stored_titles, override_ids))
+            })
+            .await?;
+
+        data.apps = apps;
+        let verdicts_by_id: std::collections::HashMap<_, _> =
+            stored_files.into_iter().map(|(id, s, h, m)| (id, (s, h, m))).collect();
+        let catalog_files = state.catalog.read().await.files().to_vec();
+        for file in &catalog_files {
+            let mut value = file_value(file, &data.libraries);
+            let id = i64::try_from(file.id).unwrap_or(i64::MAX);
+            if let Some(&(sig, hash, modified)) = verdicts_by_id.get(&id) {
+                value["verificationStatus"] =
+                    crate::content::verification::status(sig, hash, modified).into();
+            }
+            data.files.push(value);
+        }
+
+        let mut catalogue_ids = state.titledb.catalogue_ids().await;
+        for id in override_ids {
+            catalogue_ids.insert(id);
+        }
+        let mut owned_map: std::collections::HashMap<String, (bool, bool, bool)> = stored_titles
+            .into_iter()
+            .map(|(id, have_base, up_to_date, complete)| (id, (have_base, up_to_date, complete)))
+            .collect();
+        for id in &catalogue_ids {
+            let ownership = owned_map.remove(id).map_or(
+                Value::Null,
+                |(hb, utd, c)| json!({"haveBase": hb, "upToDate": utd, "complete": c}),
+            );
+            data.titles.push(json!({"titleId": id, "_catalogue": true, "ownership": ownership}));
+        }
+        for (id, (hb, utd, c)) in owned_map {
+            data.titles.push(json!({
+                "titleId": id,
+                "_catalogue": false,
+                "ownership": {"haveBase": hb, "upToDate": utd, "complete": c}
+            }));
+        }
+        Ok(data)
     }
     pub async fn load_apps(state: &AppState, can_admin: bool) -> anyhow::Result<Self> {
         // The storage-free fallback discovers synthetic apps while hydrating
@@ -271,28 +400,41 @@ impl GraphData {
         let prefer_multicontent =
             state.settings.read().await.library.management.deduplication.prefer_multicontent;
         hydrate_downloads(&mut data, prefer_multicontent);
+        let mut apps_by_title: std::collections::HashMap<&str, Vec<&Value>> =
+            std::collections::HashMap::new();
+        for app in &data.apps {
+            if let Some(title_id) = app["titleId"].as_str() {
+                apps_by_title.entry(title_id).or_default().push(app);
+            }
+        }
+        let stored_by_title: std::collections::HashMap<&str, &Value> =
+            stored_titles.iter().filter_map(|t| t["titleId"].as_str().map(|id| (id, t))).collect();
         for title in &mut data.titles {
             let id = title["titleId"].as_str().unwrap_or_default();
-            let apps = data.apps.iter().filter(|a| a["titleId"] == id).collect::<Vec<_>>();
             let owned = tracked.contains(id);
-            let base = apps.iter().any(|a| a["owned"] == true && a["appType"] == "BASE");
-            let latest = apps
-                .iter()
-                .filter(|a| a["appType"] == "UPDATE")
-                .filter_map(|a| a["appVersion"].as_u64())
-                .max();
-            let have = apps
-                .iter()
-                .filter(|a| a["appType"] == "UPDATE" && a["owned"] == true)
-                .filter_map(|a| a["appVersion"].as_u64())
-                .max();
-            let complete =
-                apps.iter().filter(|a| a["appType"] == "DLC").all(|a| a["owned"] == true);
-            title["ownership"] = stored_titles.iter().find(|t| t["titleId"] == id).map_or_else(
-                || if owned {
-                    json!({"haveBase":base,"upToDate":have>=latest,"complete":complete})
-                } else {
-                    Value::Null
+            title["ownership"] = stored_by_title.get(id).map_or_else(
+                || {
+                    if owned {
+                        let apps = apps_by_title.get(id).map_or(&[][..], Vec::as_slice);
+                        let base = apps.iter().any(|a| a["owned"] == true && a["appType"] == "BASE");
+                        let latest = apps
+                            .iter()
+                            .filter(|a| a["appType"] == "UPDATE")
+                            .filter_map(|a| a["appVersion"].as_u64())
+                            .max();
+                        let have = apps
+                            .iter()
+                            .filter(|a| a["appType"] == "UPDATE" && a["owned"] == true)
+                            .filter_map(|a| a["appVersion"].as_u64())
+                            .max();
+                        let complete = apps
+                            .iter()
+                            .filter(|a| a["appType"] == "DLC")
+                            .all(|a| a["owned"] == true);
+                        json!({"haveBase":base,"upToDate":have>=latest,"complete":complete})
+                    } else {
+                        Value::Null
+                    }
                 },
                 |stored| json!({"haveBase":stored["haveBase"] == 1,"upToDate":stored["upToDate"] == 1,"complete":stored["complete"] == 1}),
             );
@@ -322,9 +464,7 @@ impl GraphData {
         }
         if let Some(storage) = &state.storage {
             if hydrate_media {
-                for title in &mut data.titles {
-                    crate::media::attach(storage, title).await?;
-                }
+                crate::media::attach_many(storage, &mut data.titles).await?;
             }
         }
         Ok(data)
@@ -638,11 +778,14 @@ pub fn select(
 
 /// Project installation links without exposing filesystem paths to shop clients.
 fn hydrate_downloads(data: &mut GraphData, prefer_multicontent: bool) {
+    let files_by_id: std::collections::HashMap<&str, &Value> =
+        data.files.iter().filter_map(|file| file["id"].as_str().map(|id| (id, file))).collect();
     for app in &mut data.apps {
-        let mut copies = data
-            .files
-            .iter()
-            .filter(|file| app["_fileIds"].as_array().is_some_and(|ids| ids.contains(&file["id"])))
+        let mut copies = app["_fileIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|id| id.as_str().and_then(|key| files_by_id.get(key).copied()))
             .collect::<Vec<_>>();
         copies.sort_by_key(|file| file_rank(file, prefer_multicontent));
         app["addedAt"] = copies
@@ -659,20 +802,46 @@ fn hydrate_downloads(data: &mut GraphData, prefer_multicontent: bool) {
             app["downloadExtension"] = file["extension"].clone();
         }
     }
-    let snapshot = data.apps.clone();
-    for app in &mut data.apps {
-        let latest = snapshot
-            .iter()
-            .filter(|other| {
-                other["owned"] == true
-                    && if app["appType"] == "BASE" {
-                        other["titleId"] == app["titleId"] && other["appType"] == "UPDATE"
-                    } else {
-                        other["appId"] == app["appId"]
-                    }
+    let mut latest_update_by_title: std::collections::HashMap<String, (u64, Value)> =
+        std::collections::HashMap::new();
+    let mut latest_by_app: std::collections::HashMap<String, (u64, Value)> =
+        std::collections::HashMap::new();
+    for other in &data.apps {
+        if other["owned"] != true {
+            continue;
+        }
+        let version = other["appVersion"].as_u64().unwrap_or(0);
+        let summary = || {
+            json!({
+                "version": other["appVersion"],
+                "owned": true,
+                "releaseDate": other["releaseDate"],
+                "displayVersion": other["displayVersion"],
             })
-            .max_by_key(|other| other["appVersion"].as_u64());
-        app["latestOwnedVersion"] = latest.map_or(Value::Null, |other| json!({"version":other["appVersion"],"owned":true,"releaseDate":other["releaseDate"],"displayVersion":other["displayVersion"]}));
+        };
+        if other["appType"] == "UPDATE" {
+            if let Some(title_id) = other["titleId"].as_str() {
+                let replace =
+                    latest_update_by_title.get(title_id).is_none_or(|(best, _)| version >= *best);
+                if replace {
+                    latest_update_by_title.insert(title_id.to_owned(), (version, summary()));
+                }
+            }
+        }
+        if let Some(app_id) = other["appId"].as_str() {
+            let replace = latest_by_app.get(app_id).is_none_or(|(best, _)| version >= *best);
+            if replace {
+                latest_by_app.insert(app_id.to_owned(), (version, summary()));
+            }
+        }
+    }
+    for app in &mut data.apps {
+        let latest = if app["appType"] == "BASE" {
+            app["titleId"].as_str().and_then(|id| latest_update_by_title.get(id)).map(|(_, v)| v)
+        } else {
+            app["appId"].as_str().and_then(|id| latest_by_app.get(id)).map(|(_, v)| v)
+        };
+        app["latestOwnedVersion"] = latest.cloned().unwrap_or(Value::Null);
     }
 }
 /// Same total order for every download-copy field, matching Ownfoil 2.5.0.

@@ -9,7 +9,11 @@ use std::{io::Cursor, path::Path, sync::LazyLock, time::Duration};
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default()
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(crate::titledb::safe_redirect_policy())
+        .build()
+        .unwrap_or_default()
 });
 // Also bounds simultaneous HTTP cache misses, independently of worker count.
 static TRANSFERS: LazyLock<tokio::sync::Semaphore> =
@@ -156,58 +160,94 @@ pub async fn ingest(
     )
 }
 
+#[cfg(test)]
 pub async fn attach(storage: &Storage, title: &mut Value) -> anyhow::Result<()> {
-    initialize(storage).await?;
-    let id = title["titleId"].as_str().unwrap_or_default().to_ascii_uppercase();
-    let slots = storage.with_connection(move |conn| {
-        let mut stmt = conn.prepare("SELECT kind,position,source,filename,width,height FROM media_slots WHERE title_id=?1 ORDER BY kind,position")?;
-        let rows = stmt.query_map([id],|r| Ok(json!({"kind":r.get::<_,String>(0)?,"position":r.get::<_,i64>(1)?,"source":r.get::<_,String>(2)?,"filename":r.get::<_,String>(3)?,"width":r.get::<_,u32>(4)?,"height":r.get::<_,u32>(5)?})))?;
-        Ok(rows.collect::<Result<Vec<_>,_>>()?)
-    }).await?;
-    let mut slots = slots;
-    for kind in KINDS {
-        let count = if *kind == "screenshot" {
-            title["screenshots"].as_array().map_or(0, Vec::len)
-        } else {
-            1
-        };
-        for position in 0..count {
-            let Some(url) =
-                source(title, kind, position).filter(|url| url.starts_with("/api/media/"))
-            else {
-                continue;
+    attach_many(storage, std::slice::from_mut(title)).await
+}
+
+pub async fn attach_many(storage: &Storage, titles: &mut [Value]) -> anyhow::Result<()> {
+    use std::collections::HashMap;
+    if titles.is_empty() {
+        return Ok(());
+    }
+    let (mut slots_by_title, assets) = storage
+        .with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT title_id,kind,position,source,filename,width,height FROM media_slots ORDER BY title_id,kind,position",
+            )?;
+            let mut by_title = HashMap::<String, Vec<Value>>::new();
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    json!({
+                        "kind": r.get::<_, String>(1)?,
+                        "position": r.get::<_, i64>(2)?,
+                        "source": r.get::<_, String>(3)?,
+                        "filename": r.get::<_, String>(4)?,
+                        "width": r.get::<_, u32>(5)?,
+                        "height": r.get::<_, u32>(6)?,
+                    }),
+                ))
+            })?;
+            for row in rows {
+                let (title_id, slot) = row?;
+                by_title.entry(title_id).or_default().push(slot);
+            }
+            let mut stmt = conn.prepare("SELECT kind,filename,width,height FROM media_assets")?;
+            let mut assets = HashMap::<(String, String), (u32, u32)>::new();
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                    (r.get::<_, u32>(2)?, r.get::<_, u32>(3)?),
+                ))
+            })?;
+            for row in rows {
+                let (key, dims) = row?;
+                assets.insert(key, dims);
+            }
+            Ok((by_title, assets))
+        })
+        .await?;
+
+    for title in titles {
+        let id = title["titleId"].as_str().unwrap_or_default().to_ascii_uppercase();
+        let mut slots = slots_by_title.remove(&id).unwrap_or_default();
+        for kind in KINDS {
+            let count = if *kind == "screenshot" {
+                title["screenshots"].as_array().map_or(0, Vec::len)
+            } else {
+                1
             };
-            let Some(filename) = url.rsplit('/').next().filter(|name| {
-                name.len() == 68
-                    && name.strip_suffix(".jpg").is_some()
-                    && name.as_bytes().iter().take(64).all(u8::is_ascii_hexdigit)
-            }) else {
-                continue;
-            };
-            let source = url.to_owned();
-            let filename = filename.to_owned();
-            let kind = kind.to_string();
-            let asset_kind = kind.clone();
-            let asset_filename = filename.clone();
-            let dimensions = storage
-                .with_connection(move |conn| {
-                    use rusqlite::OptionalExtension;
-                    conn.query_row(
-                        "SELECT width,height FROM media_assets WHERE kind=?1 AND filename=?2",
-                        params![asset_kind, asset_filename],
-                        |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)),
-                    )
-                    .optional()
-                    .map_err(crate::storage::StorageError::from)
-                })
-                .await?;
-            if let Some((width, height)) = dimensions {
-                slots.retain(|slot| slot["kind"] != kind || slot["position"] != position);
-                slots.push(json!({"kind":kind,"position":position,"source":source,"filename":filename,"width":width,"height":height}));
+            for position in 0..count {
+                let Some(url) =
+                    source(title, kind, position).filter(|url| url.starts_with("/api/media/"))
+                else {
+                    continue;
+                };
+                let Some(filename) = url.rsplit('/').next().filter(|name| {
+                    name.len() == 68
+                        && name.strip_suffix(".jpg").is_some()
+                        && name.as_bytes().iter().take(64).all(u8::is_ascii_hexdigit)
+                }) else {
+                    continue;
+                };
+                if let Some(&(width, height)) =
+                    assets.get(&((*kind).to_string(), filename.to_string()))
+                {
+                    slots.retain(|slot| slot["kind"] != *kind || slot["position"] != position);
+                    slots.push(json!({
+                        "kind": kind,
+                        "position": position,
+                        "source": url,
+                        "filename": filename,
+                        "width": width,
+                        "height": height,
+                    }));
+                }
             }
         }
+        title["_media"] = json!(slots);
     }
-    title["_media"] = json!(slots);
     Ok(())
 }
 
@@ -221,9 +261,7 @@ pub async fn download(
     if url.starts_with("/api/media/") {
         return Ok(());
     }
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        bail!("Invalid artwork URL")
-    }
+    crate::titledb::validate_outbound_url(url)?;
     let lock = DOWNLOADS
         .entry(source_hash(url))
         .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))

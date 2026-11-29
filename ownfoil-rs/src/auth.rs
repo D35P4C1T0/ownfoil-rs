@@ -27,18 +27,27 @@
 //! **Security:** Use `chmod 600` on the auth file. The server warns if it is world-readable (Unix).
 
 use std::path::Path;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use scrypt::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use scrypt::{Scrypt, password_hash};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tracing::warn;
 
+const VERIFY_CACHE_TTL: Duration = Duration::from_secs(300);
+const VERIFY_CACHE_MAX: usize = 256;
+static SCRYPT_SEMAPHORE: LazyLock<tokio::sync::Semaphore> =
+    LazyLock::new(|| tokio::sync::Semaphore::new(2));
+
 #[derive(Debug, Clone)]
 pub struct AuthSettings {
     users: DashMap<String, AuthRecord>,
+    verify_cache: Arc<DashMap<(String, [u8; 32]), Instant>>,
 }
 
 #[derive(Debug, Clone)]
@@ -83,7 +92,7 @@ impl AuthSettings {
             );
         }
 
-        Self { users: mapped }
+        Self { users: mapped, verify_cache: Arc::new(DashMap::new()) }
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -100,17 +109,55 @@ impl AuthSettings {
         users
     }
 
+    #[cfg(test)]
     pub fn is_authorized(&self, username: &str, password: &str) -> bool {
         self.users.get(username).is_some_and(|record| match &record.credential {
             Credential::Plaintext(known_password) => {
                 password.as_bytes().ct_eq(known_password.as_bytes()).into()
             }
-            Credential::Scrypt(hash) => {
-                PasswordHash::new(hash).is_ok_and(|parsed| {
-                    Scrypt.verify_password(password.as_bytes(), &parsed).is_ok()
-                }) || verify_werkzeug_scrypt(password, hash)
-            }
+            Credential::Scrypt(hash) => verify_scrypt(password, hash),
         })
+    }
+
+    pub async fn is_authorized_async(&self, username: &str, password: &str) -> bool {
+        let Some(credential) = self.users.get(username).map(|record| record.credential.clone())
+        else {
+            return false;
+        };
+        match credential {
+            Credential::Plaintext(known_password) => {
+                password.as_bytes().ct_eq(known_password.as_bytes()).into()
+            }
+            Credential::Scrypt(hash) => {
+                let digest = verify_cache_digest(password, &hash);
+                let cache_key = (username.to_string(), digest);
+                let now = Instant::now();
+                if let Some(expires) = self.verify_cache.get(&cache_key) {
+                    if *expires > now {
+                        return true;
+                    }
+                    drop(expires);
+                    self.verify_cache.remove(&cache_key);
+                }
+                let Ok(_permit) = SCRYPT_SEMAPHORE.acquire().await else {
+                    return false;
+                };
+                let password = password.to_string();
+                let valid = tokio::task::spawn_blocking(move || verify_scrypt(&password, &hash))
+                    .await
+                    .unwrap_or(false);
+                if valid {
+                    if self.verify_cache.len() >= VERIFY_CACHE_MAX {
+                        self.verify_cache.retain(|_, expires| *expires > now);
+                        if self.verify_cache.len() >= VERIFY_CACHE_MAX {
+                            self.verify_cache.clear();
+                        }
+                    }
+                    self.verify_cache.insert(cache_key, now + VERIFY_CACHE_TTL);
+                }
+                valid
+            }
+        }
     }
 
     pub fn roles(&self, username: &str) -> Option<AuthRoles> {
@@ -122,6 +169,7 @@ impl AuthSettings {
     }
 
     pub fn upsert_hashed_user(&self, username: String, password_hash: String, roles: AuthRoles) {
+        self.verify_cache.retain(|(cached_user, _), _| cached_user != &username);
         self.users.insert(
             username,
             AuthRecord {
@@ -134,13 +182,37 @@ impl AuthSettings {
     }
 
     pub fn remove_user(&self, username: &str) {
+        self.verify_cache.retain(|(cached_user, _), _| cached_user != username);
         self.users.remove(username);
     }
+}
+
+fn verify_scrypt(password: &str, hash: &str) -> bool {
+    PasswordHash::new(hash)
+        .is_ok_and(|parsed| Scrypt.verify_password(password.as_bytes(), &parsed).is_ok())
+        || verify_werkzeug_scrypt(password, hash)
+}
+
+fn verify_cache_digest(password: &str, hash: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(password.as_bytes());
+    hasher.update([0]);
+    hasher.update(hash.as_bytes());
+    hasher.finalize().into()
 }
 
 pub fn hash_password(password: &str) -> Result<String, password_hash::Error> {
     let salt = SaltString::generate(&mut rand::rngs::OsRng);
     Scrypt.hash_password(password.as_bytes(), &salt).map(|hash| hash.to_string())
+}
+
+pub async fn hash_password_async(password: String) -> Result<String, password_hash::Error> {
+    let Ok(_permit) = SCRYPT_SEMAPHORE.acquire().await else {
+        return Err(password_hash::Error::Algorithm);
+    };
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|_| password_hash::Error::Algorithm)?
 }
 
 fn verify_werkzeug_scrypt(password: &str, encoded: &str) -> bool {

@@ -62,6 +62,13 @@ impl Drop for Temporary {
     }
 }
 
+struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn roundtrip(source: &Path, target: &Path) -> anyhow::Result<()> {
     let (mut source_file, source_root) = archive::root(source)?;
     let (mut target_file, target_root) = archive::root(target)?;
@@ -121,6 +128,7 @@ pub async fn run(
         let before = std::fs::metadata(&source)?;
         let depth = management.verification.depth.clone();
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(cancelled.clone());
         let cancel_work = cancelled.clone();
         let (progress_tx, mut progress_rx) = tokio::sync::watch::channel(0u64);
         let mut work = tokio::task::spawn_blocking(move || {
@@ -149,7 +157,9 @@ pub async fn run(
                         cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                     let percent = *progress_rx.borrow_and_update();
-                    crate::tasks::progress(storage, task_id, i64::try_from(percent)?).await?;
+                    if let Err(error) = crate::tasks::progress(storage, task_id, i64::try_from(percent).unwrap_or(100)).await {
+                        tracing::warn!(task_id, %error, "transient error reporting verification progress");
+                    }
                 }
             }
         };
@@ -266,8 +276,27 @@ pub async fn run(
     record.write_all(data.to_string().as_bytes())?;
     record.sync_all()?;
     sync_parent(&journal)?;
-    // Hard-link publication fails if the target appeared meanwhile; it never overwrites it.
-    if let Err(error) = std::fs::hard_link(&temporary.0, &target) {
+    // Hard-link publication fails if the target appeared meanwhile; fall back to rename on
+    // filesystems that do not support hard links (SMB/exFAT/FUSE).
+    let published = match std::fs::hard_link(&temporary.0, &target) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::CrossesDevices
+            ) =>
+        {
+            if target.try_exists()? {
+                Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+            } else {
+                std::fs::rename(&temporary.0, &target)
+            }
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = published {
         std::fs::remove_file(&journal)?;
         return Err(error.into());
     }
@@ -366,6 +395,22 @@ async fn finalize(state: &AppState, data: &Value) -> anyhow::Result<()> {
 }
 
 pub async fn recover(state: &AppState) -> anyhow::Result<()> {
+    let roots = state.settings.read().await.library.paths.clone();
+    for root in &roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for entry in
+            walkdir::WalkDir::new(root).follow_links(false).into_iter().filter_map(Result::ok)
+        {
+            if entry.file_type().is_file() {
+                let name = entry.file_name().to_string_lossy();
+                if name.starts_with(".ownfoil-") && name.ends_with("-conversion.tmp") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
     if !state.data_dir.is_dir() {
         return Ok(());
     }

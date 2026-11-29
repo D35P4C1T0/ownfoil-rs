@@ -1,7 +1,7 @@
 //! Admin activity pages and multiplexed realtime snapshots.
 use super::{
     AppState,
-    auth::{Access, ensure_access},
+    auth::{Access, authenticate_access, ensure_access},
     error::ApiError,
 };
 use axum::{
@@ -64,8 +64,12 @@ pub async fn websocket(
     Query(params): Query<std::collections::HashMap<String, String>>,
     upgrade: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    access(&state, &headers, &jar).await?;
+    let (username, via_session) =
+        authenticate_access(&state, &headers, super::handlers::session_token(&jar), Access::Admin)
+            .await?;
     super::handlers::ensure_same_origin(&headers)?;
+    let session_cookie =
+        via_session.then(|| super::handlers::session_token(&jar).map(str::to_owned)).flatten();
     let topics = params
         .get("topics")
         .map_or("tasks,workers", String::as_str)
@@ -76,6 +80,7 @@ pub async fn websocket(
     Ok(upgrade.on_upgrade(move |mut socket|async move {
         let mut previous=std::collections::HashMap::<String,Vec<Value>>::new();
         let mut ticker=tokio::time::interval(std::time::Duration::from_millis(250));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut heartbeat = Heartbeat::default();
         let mut heartbeat_timer = tokio::time::interval_at(
             tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
@@ -97,8 +102,16 @@ pub async fn websocket(
                     if !matches!(sent, Ok(Ok(()))) { break; }
                 },
                 _=ticker.tick()=>{
-                    // Revoked sessions stop receiving privileged filesystem/task data.
-                    if access(&state,&headers,&jar).await.is_err() {break;}
+                    // Revoked sessions or removed/demoted admins stop receiving privileged data
+                    // without re-running scrypt on every tick.
+                    if let Some(token) = &session_cookie {
+                        if state.sessions.get(token).as_deref() != Some(username.as_str()) {
+                            break;
+                        }
+                    }
+                    if !state.auth.roles(&username).is_some_and(|roles| roles.admin_access) {
+                        break;
+                    }
                     for topic in &topics {
                         let rows=if topic=="workers" {crate::tasks::workers(&state).await} else if let Some(storage)=&state.storage {crate::tasks::list(storage).await} else {Ok(Vec::new())};
                         let Ok(mut rows)=rows else {break;};

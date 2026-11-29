@@ -30,17 +30,30 @@ pub async fn ensure_access(
     if access == Access::Shop && state.settings.read().await.shop.public {
         return Ok(());
     }
-    let username = session_token
-        .and_then(|token| state.sessions.get(token))
-        .or_else(|| {
-            extract_basic_auth(headers).and_then(|(username, password)| {
-                state.auth.is_authorized(&username, &password).then_some(username)
-            })
-        })
-        .ok_or_else(|| {
+    let _ = authenticate_access(state, headers, session_token, access).await?;
+    Ok(())
+}
+
+pub async fn authenticate_access(
+    state: &AppState,
+    headers: &HeaderMap,
+    session_token: Option<&str>,
+    access: Access,
+) -> Result<(String, bool), ApiError> {
+    let (username, via_session) =
+        if let Some(username) = session_token.and_then(|token| state.sessions.get(token)) {
+            (username, true)
+        } else if let Some((username, password)) = extract_basic_auth(headers) {
+            if state.auth.is_authorized_async(&username, &password).await {
+                (username, false)
+            } else {
+                warn!("unauthorized request");
+                return Err(ApiError::Unauthorized);
+            }
+        } else {
             warn!("unauthorized request");
-            ApiError::Unauthorized
-        })?;
+            return Err(ApiError::Unauthorized);
+        };
     let roles = state.auth.roles(&username).ok_or(ApiError::Unauthorized)?;
     let allowed = match access {
         Access::Shop => roles.shop_access || roles.admin_access,
@@ -49,7 +62,7 @@ pub async fn ensure_access(
     };
     if allowed {
         debug!(%username, ?access, "authorized request");
-        return Ok(());
+        return Ok((username, via_session));
     }
 
     warn!(%username, ?access, "forbidden request");

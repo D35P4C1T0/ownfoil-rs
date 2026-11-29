@@ -439,7 +439,8 @@ async fn mutate(ctx: &Context, field: &str, args: &Value) -> anyhow::Result<Valu
                 .set_extracted_overrides(storage.extracted_title_records().await?)
                 .await?;
             crate::tasks::enqueue(storage, "process_library", json!({})).await?;
-            let refreshed = GraphData::load(&ctx.state, true).await?;
+            let refreshed =
+                GraphData::load_titles(&ctx.state, true, vec![title_id.clone()]).await?;
             Ok(refreshed.title(&json!(title_id)))
         }
         _ => bail!("Unknown mutation"),
@@ -460,8 +461,8 @@ pub async fn get(
     headers: HeaderMap,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    graph_access(&state, &headers, &jar).await?;
     let Some(query) = params.get("query") else {
+        graph_access(&state, &headers, &jar).await?;
         return Ok(axum::response::Html(
             async_graphql::http::GraphiQLSource::build().endpoint("/api/graphql").finish(),
         )
@@ -506,6 +507,7 @@ async fn dispatch(
     // Direct detail roots can hydrate only the requested games. Other root
     // shapes retain the complete catalogue for filtering and statistics.
     let title_ids = direct_title_ids(&mut request);
+    let lightweight_roots = lightweight_query_roots(&mut request);
     let apps_only = request.parsed_query().is_ok_and(|doc| {
         doc.operations.iter().all(|(_, op)| {
             op.node.ty == async_graphql_parser::types::OperationType::Query
@@ -516,15 +518,30 @@ async fn dispatch(
                 })
         })
     });
+    let want_media = request.query.contains("icon")
+        || request.query.contains("banner")
+        || request.query.contains("screenshots");
     let sql_apps = apps_only && state.storage.is_some();
     let data = if sql_apps {
         Ok(GraphData { can_admin, ..GraphData::default() })
+    } else if let Some((need_stats, need_tasks, need_workers, need_libraries)) =
+        lightweight_roots.filter(|_| state.storage.is_some())
+    {
+        GraphData::load_admin_or_stats(
+            &state,
+            can_admin,
+            need_stats,
+            need_tasks,
+            need_workers,
+            need_libraries,
+        )
+        .await
     } else if let Some(ids) = title_ids.filter(|_| state.storage.is_some()) {
         GraphData::load_titles(&state, can_admin, ids).await
     } else if apps_only {
         GraphData::load_apps(&state, can_admin).await
     } else {
-        GraphData::load(&state, can_admin).await
+        GraphData::load_with_media(&state, can_admin, want_media).await
     }
     .map_err(|error| {
         tracing::error!(%error,"GraphQL snapshot failed");
@@ -596,19 +613,57 @@ fn direct_title_ids(request: &mut Request) -> Option<Vec<String>> {
     (!ids.is_empty()).then_some(ids)
 }
 
+fn lightweight_query_roots(request: &mut Request) -> Option<(bool, bool, bool, bool)> {
+    let selected = request.operation_name.clone();
+    let document = request.parsed_query().ok()?;
+    let mut matched = false;
+    let mut need_stats = false;
+    let mut need_tasks = false;
+    let mut need_workers = false;
+    let mut need_libraries = false;
+    for (name, operation) in document.operations.iter() {
+        if selected
+            .as_deref()
+            .is_some_and(|selected| name.is_none_or(|name| name.as_str() != selected))
+        {
+            continue;
+        }
+        if operation.node.ty != async_graphql_parser::types::OperationType::Query {
+            return None;
+        }
+        for selection in &operation.node.selection_set.node.items {
+            let async_graphql_parser::types::Selection::Field(field) = &selection.node else {
+                return None;
+            };
+            match field.node.name.node.as_str() {
+                "stats" => need_stats = true,
+                "tasks" | "task" => need_tasks = true,
+                "workers" => need_workers = true,
+                "libraries" => need_libraries = true,
+                "__typename" | "__schema" | "__type" => {}
+                _ => return None,
+            }
+            matched = true;
+        }
+    }
+    matched.then_some((need_stats, need_tasks, need_workers, need_libraries))
+}
+
 async fn graph_access(
     state: &AppState,
     headers: &HeaderMap,
     jar: &CookieJar,
 ) -> Result<(bool, bool), ApiError> {
     let public = state.settings.read().await.shop.public;
-    let username = super::handlers::session_token(jar)
-        .and_then(|token| state.sessions.get(token))
-        .or_else(|| {
-            extract_basic_auth(headers).and_then(|(name, password)| {
-                state.auth.is_authorized(&name, &password).then_some(name)
-            })
-        });
+    let username = if let Some(username) =
+        super::handlers::session_token(jar).and_then(|token| state.sessions.get(token))
+    {
+        Some(username)
+    } else if let Some((name, password)) = extract_basic_auth(headers) {
+        state.auth.is_authorized_async(&name, &password).await.then_some(name)
+    } else {
+        None
+    };
     let Some(username) = username else {
         return if public { Ok((false, true)) } else { Err(ApiError::Unauthorized) };
     };

@@ -16,11 +16,12 @@ use axum_extra::extract::Form;
 use axum_extra::extract::cookie::{Cookie, CookieJar};
 use futures_util::stream::StreamExt;
 use percent_encoding::percent_decode_str;
+use subtle::ConstantTimeEq;
 use tower_governor::{
     GovernorLayer, errors::GovernorError, governor::GovernorConfigBuilder,
     key_extractor::KeyExtractor,
 };
-use tower_http::compression::CompressionLayer;
+use tower_http::compression::{CompressionLayer, Predicate, predicate::DefaultPredicate};
 use tracing::{debug, warn};
 
 use crate::catalog::{ContentKind, TitleVersions};
@@ -29,7 +30,7 @@ use crate::shop::{
     ClientKind, identify_client, is_cyberfoil_request, is_shop_client_request, request_prefers_html,
 };
 
-use crate::auth::{AuthRoles, hash_password};
+use crate::auth::{AuthRoles, hash_password_async};
 use crate::config::TitleDbConfig;
 use crate::settings::{SchedulerSettings, ShopSettings, TitleSettings};
 use crate::storage::{NewLibrary, NewUser};
@@ -125,6 +126,26 @@ use super::responses::{
 };
 use super::state::AppState;
 
+#[derive(Clone, Default)]
+struct ShopCompressionPredicate(DefaultPredicate);
+
+impl Predicate for ShopCompressionPredicate {
+    fn should_compress<B: axum::body::HttpBody>(&self, response: &axum::http::Response<B>) -> bool {
+        if response.status() == axum::http::StatusCode::PARTIAL_CONTENT {
+            return false;
+        }
+        if response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|content_type| content_type.starts_with("application/octet-stream"))
+        {
+            return false;
+        }
+        self.0.should_compress(response)
+    }
+}
+
 /// Build the Axum router with all routes, layers (rate limit, request ID, trace), and state.
 pub fn router(state: AppState) -> Router {
     let governor_conf = GovernorConfigBuilder::default()
@@ -211,7 +232,7 @@ pub fn router(state: AppState) -> Router {
             axum::http::header::HeaderName::from_static("x-request-id"),
         ))
         .layer(tower_http::trace::TraceLayer::new_for_http())
-        .layer(CompressionLayer::new())
+        .layer(CompressionLayer::new().compress_when(ShopCompressionPredicate::default()))
         .with_state(state);
 
     if let Some(governor_conf) = governor_conf {
@@ -300,6 +321,10 @@ async fn shop_root(
         return Ok(admin_page(&state).await);
     }
 
+    if shop.tinfoil_only_mode && client != ClientKind::Tinfoil {
+        return Err(ApiError::Forbidden);
+    }
+
     if client != ClientKind::Browser && !client_enabled(&state, client).await {
         return Ok(client_error_response(client, "Shop access from this client is disabled."));
     }
@@ -334,7 +359,6 @@ fn shop_for_client(shop: &crate::shop::ShopConfig, client: ClientKind) -> crate:
     }
 }
 
-#[allow(clippy::significant_drop_tightening)]
 #[allow(clippy::result_large_err)] // Return the ready HTTP response without an extra allocation.
 async fn verify_client_host(
     state: &AppState,
@@ -344,19 +368,31 @@ async fn verify_client_host(
     if !matches!(client, ClientKind::Tinfoil | ClientKind::CyberFoil) {
         return Ok(None);
     }
-    let secure = headers
+    let scheme = if headers
         .get("x-forwarded-proto")
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("https"));
-    if !secure {
-        return Ok(None);
-    }
+        .is_some_and(|value| value.eq_ignore_ascii_case("https"))
+    {
+        "https"
+    } else {
+        "http"
+    };
     let request_host =
         headers.get("host").and_then(|value| value.to_str().ok()).unwrap_or_default();
     let request_hauth =
         headers.get("hauth").and_then(|value| value.to_str().ok()).unwrap_or_default();
-    let mut settings = state.settings.write().await;
-    let configured_host = settings.shop.host.clone();
+    let (configured_host, stored) = {
+        let settings = state.settings.read().await;
+        let configured_host = settings.shop.host.clone();
+        let stored = match client {
+            ClientKind::Tinfoil => settings.shop.clients.tinfoil.hauth.get(request_host).cloned(),
+            ClientKind::CyberFoil => {
+                settings.shop.clients.cyberfoil.hauth.get(request_host).cloned()
+            }
+            ClientKind::Browser | ClientKind::Sphaira => None,
+        };
+        (configured_host, stored)
+    };
     if configured_host.is_empty() {
         return Ok(None);
     }
@@ -366,34 +402,28 @@ async fn verify_client_host(
             &format!("Incorrect URL referrer detected: {request_host}."),
         ));
     }
-    let stored = match client {
-        ClientKind::Tinfoil => settings.shop.clients.tinfoil.hauth.get(request_host).cloned(),
-        ClientKind::CyberFoil => settings.shop.clients.cyberfoil.hauth.get(request_host).cloned(),
-        ClientKind::Browser | ClientKind::Sphaira => None,
-    };
     if let Some(stored) = stored {
-        if stored != request_hauth {
+        if !bool::from(stored.as_bytes().ct_eq(request_hauth.as_bytes())) {
             return Err(client_error_response(
                 client,
                 &format!("Incorrect Hauth for URL `{request_host}`."),
             ));
         }
-        return Ok(Some(format!("https://{configured_host}")));
+        return Ok(Some(format!("{scheme}://{configured_host}")));
     }
 
-    let admin = extract_basic_auth(headers)
-        .and_then(|(username, password)| {
-            state
-                .auth
-                .is_authorized(&username, &password)
-                .then(|| state.auth.roles(&username))
-                .flatten()
-        })
-        .is_some_and(|roles| roles.admin_access);
+    let admin = if let Some((username, password)) = extract_basic_auth(headers) {
+        state.auth.is_authorized_async(&username, &password).await
+            && state.auth.roles(&username).is_some_and(|roles| roles.admin_access)
+    } else {
+        false
+    };
     if admin && !request_hauth.is_empty() {
+        let mut settings = state.settings.write().await;
+        let mut candidate = settings.clone();
         match client {
             ClientKind::Tinfoil => {
-                settings
+                candidate
                     .shop
                     .clients
                     .tinfoil
@@ -401,7 +431,7 @@ async fn verify_client_host(
                     .insert(request_host.to_string(), request_hauth.to_string());
             }
             ClientKind::CyberFoil => {
-                settings
+                candidate
                     .shop
                     .clients
                     .cyberfoil
@@ -410,10 +440,12 @@ async fn verify_client_host(
             }
             ClientKind::Browser | ClientKind::Sphaira => {}
         }
-        if settings.save(&state.settings_path).is_err() {
+        if candidate.save(&state.settings_path).is_err() {
             return Err(client_error_response(client, "Failed to persist Hauth."));
         }
-        return Ok(Some(format!("https://{request_host}")));
+        *settings = candidate;
+        drop(settings);
+        return Ok(Some(format!("{scheme}://{request_host}")));
     }
     Ok(None)
 }
@@ -952,7 +984,7 @@ async fn login_post(
     Form(form): Form<LoginForm>,
 ) -> Result<(CookieJar, Redirect), ApiError> {
     ensure_same_origin(&headers)?;
-    if !state.auth.is_authorized(&form.username, &form.password) {
+    if !state.auth.is_authorized_async(&form.username, &form.password).await {
         return Ok((jar, Redirect::to("/admin/login?error=1")));
     }
     let redirect = state.auth.roles(&form.username).map_or("/setup", |roles| {
@@ -1059,6 +1091,16 @@ async fn settings_post(
     ensure_access(&state, &headers, session_token(&jar), Access::Admin).await?;
     ensure_same_origin(&headers)?;
     if let Some(titledb) = body.titledb {
+        if !crate::titledb::valid_region_or_language(&titledb.region)
+            || !crate::titledb::valid_region_or_language(&titledb.language)
+        {
+            return Err(ApiError::InvalidPath);
+        }
+        if let Some(url) = &titledb.url_override {
+            if crate::titledb::validate_outbound_url(url).is_err() {
+                return Err(ApiError::InvalidPath);
+            }
+        }
         state.titledb.set_config(titledb.clone()).await;
         if let Err(e) = super::settings::save_settings(&state.data_dir, &titledb) {
             tracing::warn!(error = %e, "failed to save settings");
@@ -1076,6 +1118,17 @@ async fn settings_titles_post(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ensure_access(&state, &headers, session_token(&jar), Access::Admin).await?;
     ensure_same_origin(&headers)?;
+    if !crate::titledb::valid_region_or_language(&body.region)
+        || !crate::titledb::valid_region_or_language(&body.language)
+    {
+        return Ok(Json(serde_json::json!({
+            "success": false,
+            "errors": [{
+                "path": "titles",
+                "error": "Region and language must contain only letters, digits, '-' or '_'."
+            }]
+        })));
+    }
     if state.titledb.region_language_available(&body.region, &body.language).await == Some(false) {
         return Ok(Json(serde_json::json!({
             "success": false,
@@ -1660,7 +1713,8 @@ async fn user_signup_post(
             backup_access: body.backup_access,
         }
     };
-    let password_hash = hash_password(&body.password).map_err(|_| ApiError::Internal)?;
+    let password_hash =
+        hash_password_async(body.password.clone()).await.map_err(|_| ApiError::Internal)?;
     let created = storage
         .create_user(
             NewUser {
@@ -1755,11 +1809,14 @@ async fn titledb_test_connectivity(
     let mut urls: Vec<(&str, String)> =
         vec![("blawar_raw", blawar_raw_url), ("blawar_jsdelivr", blawar_jsdelivr_url)];
     if let Some(u) = &config.url_override {
-        urls.push(("url_override", u.clone()));
+        if crate::titledb::validate_outbound_url(u).is_ok() {
+            urls.push(("url_override", u.clone()));
+        }
     }
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
+        .redirect(crate::titledb::safe_redirect_policy())
         .build()
         .unwrap_or_default();
 

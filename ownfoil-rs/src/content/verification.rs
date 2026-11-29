@@ -8,7 +8,7 @@ use super::{
 use anyhow::{Context, ensure};
 use nx_archive::formats::{
     Keyset,
-    cnmt::Cnmt,
+    cnmt::{Cnmt, PackagedContentType},
     nca::{Nca, decrypt_with_header_key},
     title_keyset::TitleKeys,
 };
@@ -408,6 +408,9 @@ pub fn verify_with_progress(
                 let cnmt = Cnmt::from_reader(&mut std::io::Cursor::new(bytes))
                     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                 for content in cnmt.content_entries {
+                    if content.info.content_type == PackagedContentType::DeltaFragment {
+                        continue;
+                    }
                     declared.insert(
                         hex::encode(content.info.content_id),
                         (content.hash, content.info.size, trusted),
@@ -494,7 +497,7 @@ pub fn verify_with_progress(
         }
     }
     for identity in declared.keys() {
-        if !ncas.iter().any(|entry| entry.name.starts_with(identity)) {
+        if !ncas.iter().any(|entry| entry.name.to_ascii_lowercase().starts_with(identity)) {
             signature = false;
             corrupt = true;
             errors.push(format!("Missing CNMT content {identity}"));
