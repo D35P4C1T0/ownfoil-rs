@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-const LATEST_MASTER_KEY_REVISION: u8 = 0x14;
+const LATEST_MASTER_KEY_REVISION: u8 = 0x16;
 
 #[derive(Debug, Clone, Serialize)]
 #[allow(clippy::struct_field_names)]

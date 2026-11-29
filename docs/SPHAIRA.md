@@ -5,7 +5,7 @@ adds a separate native Ownfoil menu. This implementation targets API protocol 1,
 using these inspected upstream revisions:
 
 - [Ownfoil a9ac747](https://github.com/a1ex4/ownfoil/tree/a9ac7479f7b54cd52731b24947ac0631cb77ba5f)
-- [Sphaira 1.0.8 / 338348e](https://github.com/NaGaa95/sphaira/tree/338348e74b6d278bc570a9be5373d25197bf6c8d)
+- [Sphaira 1.1.1 / master 8524967](https://github.com/NaGaa95/sphaira/tree/8524967) (including 1.0.9 background install queue, 1.1.0 firmware 21–23 NCA key generations, and post-1.1.1 DLC `appVersion` queue matching)
 
 ## Connection and discovery
 

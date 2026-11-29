@@ -89,6 +89,7 @@ pub enum KeyGeneration {
     /// Key generation observed in modern NCA headers.
     Gen21_0_0 = 0x15,
     Gen22_0_0 = 0x16,
+    Gen23_0_0 = 0x17,
     /// Invalid key generation
     Invalid = 0xFF,
 }

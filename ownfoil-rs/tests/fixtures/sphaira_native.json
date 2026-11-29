@@ -1,5 +1,5 @@
 {
-  "source": "NaGaa95/sphaira@338348e74b6d278bc570a9be5373d25197bf6c8d sphaira/source/utils/ownfoil_api.cpp",
+  "source": "NaGaa95/sphaira@1.1.1+PR#458 (8524967) sphaira/source/utils/ownfoil_api.cpp",
   "cases": [
     {
       "name": "all_NAME",
@@ -129,7 +129,7 @@
     },
     {
       "name": "dlc_NAME",
-      "query": "query($page:Int!,$pageSize:Int!,$titleIds:[String!],$appIds:[String!]){apps(owned:true,appType:[DLC],groupByAppId:true,filter:{titleId:{in:$titleIds},appId:{notIn:$appIds}},orderBy:{field:NAME,direction:DESC},page:$page,pageSize:$pageSize){total items{appId titleId displayVersion downloadUrl downloadExtension titledb{name publisher banner(size:THUMB){url local}} title{name icon(size:THUMB){url local}}}}}",
+      "query": "query($page:Int!,$pageSize:Int!,$titleIds:[String!],$appIds:[String!]){apps(owned:true,appType:[DLC],groupByAppId:true,filter:{titleId:{in:$titleIds},appId:{notIn:$appIds}},orderBy:{field:NAME,direction:DESC},page:$page,pageSize:$pageSize){total items{appId titleId appVersion displayVersion downloadUrl downloadExtension titledb{name publisher banner(size:THUMB){url local}} title{name icon(size:THUMB){url local}}}}}",
       "variables": {
         "page": 1,
         "pageSize": 40,
@@ -143,7 +143,7 @@
     },
     {
       "name": "dlc_ADDED_AT",
-      "query": "query($page:Int!,$pageSize:Int!,$titleIds:[String!],$appIds:[String!]){apps(owned:true,appType:[DLC],groupByAppId:true,filter:{titleId:{in:$titleIds},appId:{notIn:$appIds}},orderBy:{field:ADDED_AT,direction:DESC},page:$page,pageSize:$pageSize){total items{appId titleId displayVersion downloadUrl downloadExtension titledb{name publisher banner(size:THUMB){url local}} title{name icon(size:THUMB){url local}}}}}",
+      "query": "query($page:Int!,$pageSize:Int!,$titleIds:[String!],$appIds:[String!]){apps(owned:true,appType:[DLC],groupByAppId:true,filter:{titleId:{in:$titleIds},appId:{notIn:$appIds}},orderBy:{field:ADDED_AT,direction:DESC},page:$page,pageSize:$pageSize){total items{appId titleId appVersion displayVersion downloadUrl downloadExtension titledb{name publisher banner(size:THUMB){url local}} title{name icon(size:THUMB){url local}}}}}",
       "variables": {
         "page": 1,
         "pageSize": 40,
@@ -157,7 +157,7 @@
     },
     {
       "name": "dlc_RELEASE_DATE",
-      "query": "query($page:Int!,$pageSize:Int!,$titleIds:[String!],$appIds:[String!]){apps(owned:true,appType:[DLC],groupByAppId:true,filter:{titleId:{in:$titleIds},appId:{notIn:$appIds}},orderBy:{field:RELEASE_DATE,direction:DESC},page:$page,pageSize:$pageSize){total items{appId titleId displayVersion downloadUrl downloadExtension titledb{name publisher banner(size:THUMB){url local}} title{name icon(size:THUMB){url local}}}}}",
+      "query": "query($page:Int!,$pageSize:Int!,$titleIds:[String!],$appIds:[String!]){apps(owned:true,appType:[DLC],groupByAppId:true,filter:{titleId:{in:$titleIds},appId:{notIn:$appIds}},orderBy:{field:RELEASE_DATE,direction:DESC},page:$page,pageSize:$pageSize){total items{appId titleId appVersion displayVersion downloadUrl downloadExtension titledb{name publisher banner(size:THUMB){url local}} title{name icon(size:THUMB){url local}}}}}",
       "variables": {
         "page": 1,
         "pageSize": 40,

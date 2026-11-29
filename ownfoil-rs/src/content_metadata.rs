@@ -497,7 +497,7 @@ mod container_tests {
     }
     #[test]
     fn modern_key_generations_parse_without_changing_header_bytes() {
-        for generation in [0x14u8, 0x15, 0x16] {
+        for generation in [0x14u8, 0x15, 0x16, 0x17] {
             let (bytes, keys) = fixture(false, 0);
             let mut header = decrypt_with_header_key(&bytes[..0xc00], &keys, 0x200, 0).unwrap();
             header[0x220] = generation;
