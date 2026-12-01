@@ -9,6 +9,7 @@ data
 ownfoil
 CyberFoil
 AGENT.md
-dist
+dist/*
+!dist/ownfoil-rs
 cross
 cross.tar.gz
