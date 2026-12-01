@@ -2,12 +2,15 @@
 
 ## Unreleased
 
+## v0.4.1 - 2026-12-01
+
+- Add firmware 23.0.0 keygen support and Sphaira 1.1.1+ DLC `appVersion` parity.
+- Address reliability, security, data-loss, access-control, and scaling audit findings across outbound URL validation, organizer recovery, task completion retries, and lightweight GraphQL admin/stats queries.
+- Align UI layouts and dropdown controls.
 - Automatically refresh enabled legacy TitleDB caches that contain only names
   and artwork, so game descriptions and other full metadata are backfilled.
-
 - Scope direct GraphQL title details to the selected games and related content,
   avoiding full TitleDB projection and artwork lookups when opening a game.
-
 - Extract localized name, publisher, icon, and display version from Control
   NCA/NACP metadata, including bounded compressed-member decoding. Persist
   extraction provenance and select the newest available owned source while
@@ -25,9 +28,8 @@
   real-library testing. All 98 files processed without failure, yielding 76
   extracted metadata records; Switch discovery, private login, and browsing
   confirmed. Installation and resume remain pending.
-- Validate 164 automated tests, including 68 exact upstream response comparisons;
-  four optional tests are ignored in the normal suite, and the scaling benchmark
-  passes separately. Strict CI Clippy, formatting, and whitespace checks pass.
+- Publish dated weekly pre-releases and stable container images via GitHub Actions.
+- Validate 178 automated tests (170 unit/integration + 8 compat route tests; 4 optional tests ignored). Strict CI Clippy, formatting, and release-plan checks pass.
 
 ## v0.4.0 - 2026-10-09
 
