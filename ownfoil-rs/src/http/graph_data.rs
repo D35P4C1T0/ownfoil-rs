@@ -5,6 +5,15 @@ mod sql;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct AdminStatsScope {
+    pub stats: bool,
+    pub tasks: bool,
+    pub workers: bool,
+    pub libraries: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct GraphData {
     pub titles: Vec<Value>,
@@ -28,26 +37,23 @@ impl GraphData {
         Self::load_scoped(state, can_admin, false, None, true, hydrate_media).await
     }
     /// Lightweight loader for queries that only access `stats`, `tasks`, `task`,
-    /// `workers`, or `libraries` (avoids parsing ~30k TitleDB JSON rows and media slots).
+    /// `workers`, or `libraries` (avoids parsing ~30k `TitleDB` JSON rows and media slots).
     pub async fn load_admin_or_stats(
         state: &AppState,
         can_admin: bool,
-        need_stats: bool,
-        need_tasks: bool,
-        need_workers: bool,
-        need_libraries: bool,
+        scope: AdminStatsScope,
     ) -> anyhow::Result<Self> {
         let Some(storage) = &state.storage else {
             return Self::load_scoped(state, can_admin, false, None, true, false).await;
         };
         let mut data = Self { can_admin, ..Self::default() };
-        if need_tasks {
+        if scope.tasks {
             data.tasks = crate::tasks::list(storage).await?;
         }
-        if need_workers {
+        if scope.workers {
             data.workers = crate::tasks::workers(state).await?;
         }
-        if need_libraries || need_stats {
+        if scope.libraries || scope.stats {
             for library in storage.list_libraries().await? {
                 data.libraries.push(json!({
                     "id": library.id.to_string(),
@@ -56,9 +62,17 @@ impl GraphData {
                 }));
             }
         }
-        if !need_stats {
-            return Ok(data);
+        if scope.stats {
+            data.populate_stats(state, storage).await?;
         }
+        Ok(data)
+    }
+
+    async fn populate_stats(
+        &mut self,
+        state: &AppState,
+        storage: &crate::storage::Storage,
+    ) -> anyhow::Result<()> {
         let (apps, stored_files, stored_titles, override_ids) = storage
             .with_connection(|conn| {
                 let mut stmt = conn.prepare("SELECT app_type, owned FROM apps")?;
@@ -110,18 +124,18 @@ impl GraphData {
             })
             .await?;
 
-        data.apps = apps;
+        self.apps = apps;
         let verdicts_by_id: std::collections::HashMap<_, _> =
             stored_files.into_iter().map(|(id, s, h, m)| (id, (s, h, m))).collect();
         let catalog_files = state.catalog.read().await.files().to_vec();
         for file in &catalog_files {
-            let mut value = file_value(file, &data.libraries);
+            let mut value = file_value(file, &self.libraries);
             let id = i64::try_from(file.id).unwrap_or(i64::MAX);
             if let Some(&(sig, hash, modified)) = verdicts_by_id.get(&id) {
                 value["verificationStatus"] =
                     crate::content::verification::status(sig, hash, modified).into();
             }
-            data.files.push(value);
+            self.files.push(value);
         }
 
         let mut catalogue_ids = state.titledb.catalogue_ids().await;
@@ -137,16 +151,16 @@ impl GraphData {
                 Value::Null,
                 |(hb, utd, c)| json!({"haveBase": hb, "upToDate": utd, "complete": c}),
             );
-            data.titles.push(json!({"titleId": id, "_catalogue": true, "ownership": ownership}));
+            self.titles.push(json!({"titleId": id, "_catalogue": true, "ownership": ownership}));
         }
         for (id, (hb, utd, c)) in owned_map {
-            data.titles.push(json!({
+            self.titles.push(json!({
                 "titleId": id,
                 "_catalogue": false,
                 "ownership": {"haveBase": hb, "upToDate": utd, "complete": c}
             }));
         }
-        Ok(data)
+        Ok(())
     }
     pub async fn load_apps(state: &AppState, can_admin: bool) -> anyhow::Result<Self> {
         // The storage-free fallback discovers synthetic apps while hydrating

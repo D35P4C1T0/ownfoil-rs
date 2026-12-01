@@ -22,7 +22,7 @@ pub fn valid_region_or_language(value: &str) -> bool {
         && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-fn is_disallowed_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+const fn is_disallowed_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     match ip {
         IpAddr::V4(v4) => is_disallowed_ipv4(v4, allow_loopback),
         IpAddr::V6(v6) => {
@@ -68,7 +68,7 @@ pub fn validate_public_url(raw: &str) -> anyhow::Result<reqwest::Url> {
     validate_url_inner(raw, false)
 }
 
-pub(crate) fn validate_outbound_url(raw: &str) -> anyhow::Result<reqwest::Url> {
+pub fn validate_outbound_url(raw: &str) -> anyhow::Result<reqwest::Url> {
     validate_url_inner(raw, cfg!(test))
 }
 
@@ -82,7 +82,7 @@ fn validate_url_inner(raw: &str, allow_test_loopback: bool) -> anyhow::Result<re
     if !allow_test_loopback
         && (lower == "localhost"
             || lower.ends_with(".localhost")
-            || lower.ends_with(".local")
+            || lower.rsplit_once('.').is_some_and(|(_, tld)| tld == "local")
             || lower.ends_with(".internal"))
     {
         anyhow::bail!("Disallowed private host");
@@ -105,7 +105,7 @@ fn validate_url_inner(raw: &str, allow_test_loopback: bool) -> anyhow::Result<re
     Ok(url)
 }
 
-pub(crate) fn safe_redirect_policy() -> reqwest::redirect::Policy {
+pub fn safe_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("Too many redirects");
@@ -578,14 +578,7 @@ impl TitleDb {
     }
 
     pub async fn catalogue_ids(&self) -> std::collections::HashSet<String> {
-        let guard = self.inner.lock().await;
-        let Ok(mut statement) = guard.db.prepare("SELECT id FROM titles") else {
-            return std::collections::HashSet::new();
-        };
-        let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) else {
-            return std::collections::HashSet::new();
-        };
-        rows.filter_map(Result::ok).collect()
+        catalogue_ids_from_db(&self.inner.lock().await.db)
     }
 
     /// Legacy caches contain names and artwork but no full metadata records.
@@ -1114,12 +1107,12 @@ async fn fetch_zstd_text(url: &str) -> Result<Option<String>, TitleDbError> {
     let bytes = read_response_bounded(response.error_for_status()?, MAX_TITLEDB_BYTES).await?;
     tokio::task::spawn_blocking(move || {
         let decoder = zstd::stream::Decoder::new(bytes.as_slice())?;
-        let mut decoded = Vec::new();
-        decoder.take(MAX_TITLEDB_BYTES as u64 + 1).read_to_end(&mut decoded)?;
-        if decoded.len() > MAX_TITLEDB_BYTES {
+        let mut output = Vec::new();
+        decoder.take(MAX_TITLEDB_BYTES as u64 + 1).read_to_end(&mut output)?;
+        if output.len() > MAX_TITLEDB_BYTES {
             return Err(TitleDbError::InvalidFormat);
         }
-        Ok(Some(String::from_utf8(decoded)?))
+        Ok(Some(String::from_utf8(output)?))
     })
     .await
     .map_err(|_| TitleDbError::BackgroundTask)?
@@ -1827,6 +1820,16 @@ fn title_count(db: &Connection) -> usize {
         .ok()
         .and_then(|count| usize::try_from(count).ok())
         .unwrap_or(0)
+}
+
+fn catalogue_ids_from_db(db: &Connection) -> std::collections::HashSet<String> {
+    let Ok(mut statement) = db.prepare("SELECT id FROM titles") else {
+        return std::collections::HashSet::new();
+    };
+    let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) else {
+        return std::collections::HashSet::new();
+    };
+    rows.filter_map(Result::ok).collect()
 }
 
 fn cnmt_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TitleCnmtInfo> {

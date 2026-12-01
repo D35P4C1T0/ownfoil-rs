@@ -206,12 +206,12 @@ fn recover_journal(root: &Path) -> Result<bool, OrganizerError> {
         let dst_len = std::fs::metadata(&entry.destination)
             .map_err(|source| io_error(&entry.destination, source))?
             .len();
-        if dst_len != src_len {
+        if dst_len == src_len {
+            false
+        } else {
             std::fs::remove_file(&entry.destination)
                 .map_err(|source| io_error(&entry.destination, source))?;
             true
-        } else {
-            false
         }
     } else if entry.source.is_file() && !entry.destination.exists() {
         if let Some(parent) = entry.destination.parent() {

@@ -446,7 +446,7 @@ async fn worker(state: AppState, worker_id: usize) {
                         .await;
                     }
                     Err(err) => {
-                        tracing::error!(task_id = id, error = %err, "failed to finish task")
+                        tracing::error!(task_id = id, error = %err, "failed to finish task");
                     }
                 }
             }

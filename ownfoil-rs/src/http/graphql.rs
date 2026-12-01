@@ -524,16 +524,13 @@ async fn dispatch(
     let sql_apps = apps_only && state.storage.is_some();
     let data = if sql_apps {
         Ok(GraphData { can_admin, ..GraphData::default() })
-    } else if let Some((need_stats, need_tasks, need_workers, need_libraries)) =
+    } else if let Some((stats, tasks, workers, libraries)) =
         lightweight_roots.filter(|_| state.storage.is_some())
     {
         GraphData::load_admin_or_stats(
             &state,
             can_admin,
-            need_stats,
-            need_tasks,
-            need_workers,
-            need_libraries,
+            super::graph_data::AdminStatsScope { stats, tasks, workers, libraries },
         )
         .await
     } else if let Some(ids) = title_ids.filter(|_| state.storage.is_some()) {
