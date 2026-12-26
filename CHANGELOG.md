@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## v0.4.2 - 2026-12-26
+
+- Major runtime CPU and latency optimization pass across GraphQL, SQLite, TitleDB, media ingestion, shop payload caching, and idle task polling (GraphQL title search ~850x faster, GraphQL apps page ~220-380x faster, full-server CPU 15.2x lower).
+- Eliminate `sync_provider` thrashing by splitting base TitleDB generation from override mutations, persisting provider fingerprints, and pruning unused SQL CTE joins/subqueries.
+- Add zero-clone borrowed GraphQL field resolution, look-ahead hydration, side-table ownership/media lookups, and a contiguous lowercased title buffer swept via SIMD `memchr::memmem`.
+- Keep a persistent SQLite connection with statement caching, single-hop direct SQL stats aggregation, generation-scoped TitleDB caches, and a read-only idle worker pre-check.
+- Cache pre-serialized JSON and Zstd payloads for `/api/titles` and `/api/shop/sections`, lower Tinfoil Zstd level to 3 with a cached RSA key, and switch artwork renditions to progressive Triangle downscaling with JPEG passthrough.
+- Trim 45 dependency crates (`zstd-sys`, `tower_governor`/`tonic`, `graphiql`/`handlebars`, unused `axum`/`axum-test`/`nx-archive` features), tune Cargo dev/release profiles, and add BuildKit and `Swatinem/rust-cache` caching in Docker and CI.
+- Validate 178 automated tests (170 unit/integration + 8 compat route tests; 4 optional tests ignored). Strict CI Clippy, formatting, and multi-arch container builds pass.
+
 ## v0.4.1 - 2026-12-01
 
 - Add firmware 23.0.0 keygen support and Sphaira 1.1.1+ DLC `appVersion` parity.
