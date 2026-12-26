@@ -14,8 +14,8 @@ mod responses;
 mod settings;
 mod state;
 
-#[cfg(test)]
-mod tests;
-
 pub use handlers::router;
 pub use state::{AppState, SessionStore};
+
+#[cfg(test)]
+mod tests;

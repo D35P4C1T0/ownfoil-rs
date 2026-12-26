@@ -483,6 +483,33 @@ fn mapping_entry<'a>(mapping: &'a mut Mapping, key: &str) -> &'a mut Mapping {
         .unwrap_or_else(|| panic!("settings migration expected mapping for {key}"))
 }
 
+/// Durable identity shared by discovery and the native client handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerSettings {
+    pub uid: String,
+}
+impl Default for ServerSettings {
+    fn default() -> Self {
+        Self { uid: uuid::Uuid::new_v4().to_string() }
+    }
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceSettings {
+    pub discovery: DiscoverySettings,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoverySettings {
+    pub enabled: bool,
+}
+impl Default for DiscoverySettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -572,32 +599,5 @@ mod tests {
         assert!(redacted.shop.clients.tinfoil.hauth.is_empty());
         assert_eq!(redacted.shop.clients.tinfoil.clientCertKey, "");
         Ok(())
-    }
-}
-
-/// Durable identity shared by discovery and the native client handshake.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ServerSettings {
-    pub uid: String,
-}
-impl Default for ServerSettings {
-    fn default() -> Self {
-        Self { uid: uuid::Uuid::new_v4().to_string() }
-    }
-}
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ServiceSettings {
-    pub discovery: DiscoverySettings,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DiscoverySettings {
-    pub enabled: bool,
-}
-impl Default for DiscoverySettings {
-    fn default() -> Self {
-        Self { enabled: true }
     }
 }

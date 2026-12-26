@@ -122,24 +122,6 @@ async fn rate_limit_middleware(
     next.run(req).await
 }
 
-#[cfg(test)]
-mod rate_limit_tests {
-    use super::*;
-
-    #[test]
-    fn forwarded_headers_cannot_choose_the_client_key() -> anyhow::Result<()> {
-        let mut request = Request::builder()
-            .header("X-Forwarded-For", "203.0.113.1")
-            .header("X-Real-IP", "203.0.113.2")
-            .body(())?;
-        request
-            .extensions_mut()
-            .insert(axum::extract::ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1234))));
-        assert_eq!(RateLimiter::extract_ip(&request), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
-        Ok(())
-    }
-}
-
 impl<S> FromRequestParts<S> for PeerAddr
 where
     S: Send + Sync,
@@ -1970,4 +1952,22 @@ async fn settings_refresh(
     ensure_same_origin(&headers)?;
     state.titledb.refresh();
     Ok(Json(serde_json::json!({ "success": true })))
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+
+    #[test]
+    fn forwarded_headers_cannot_choose_the_client_key() -> anyhow::Result<()> {
+        let mut request = Request::builder()
+            .header("X-Forwarded-For", "203.0.113.1")
+            .header("X-Real-IP", "203.0.113.2")
+            .body(())?;
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1234))));
+        assert_eq!(RateLimiter::extract_ip(&request), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        Ok(())
+    }
 }
