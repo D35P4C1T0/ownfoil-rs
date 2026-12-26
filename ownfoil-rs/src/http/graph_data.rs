@@ -857,11 +857,8 @@ impl GraphData {
                 );
             }
         }
-        let prefer_multicontent = if hydrate_files || state.storage.is_none() {
-            state.settings.read().await.library.management.deduplication.prefer_multicontent
-        } else {
-            false
-        };
+        let prefer_multicontent = (hydrate_files || state.storage.is_none())
+            && state.settings.read().await.library.management.deduplication.prefer_multicontent;
         hydrate_downloads(&mut data, prefer_multicontent);
         let mut apps_by_title: HashMap<&str, Vec<&Value>> = HashMap::new();
         for app in &data.apps {
