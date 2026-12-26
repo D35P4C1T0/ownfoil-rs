@@ -100,6 +100,7 @@ mod tests {
             sessions,
             titledb,
             titles_cache: Arc::new(RwLock::new(None)),
+            shop_sections_cache: Arc::new(RwLock::new(Vec::new())),
             data_dir,
             titledb_progress_tx: progress_tx,
         }
@@ -128,6 +129,7 @@ mod tests {
             sessions,
             titledb,
             titles_cache: Arc::new(RwLock::new(None)),
+            shop_sections_cache: Arc::new(RwLock::new(Vec::new())),
             data_dir,
             titledb_progress_tx: progress_tx,
         }

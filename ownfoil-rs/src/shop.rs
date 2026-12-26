@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use aes::Aes128;
 use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use axum::http::HeaderMap;
@@ -22,6 +24,8 @@ CQIDAQAB
 
 const TINFOIL_HEADERS: [&str; 7] =
     ["Theme", "Uid", "Version", "Revision", "Language", "Hauth", "Uauth"];
+static DEFAULT_TINFOIL_RSA_KEY: LazyLock<Option<RsaPublicKey>> =
+    LazyLock::new(|| RsaPublicKey::from_public_key_pem(DEFAULT_TINFOIL_PUBLIC_KEY).ok());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientKind {
@@ -128,30 +132,40 @@ pub fn request_prefers_html(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value.contains("text/html"))
 }
 
-pub fn encrypt_shop_payload<T: Serialize>(
-    payload: &T,
+pub fn compress_shop_bytes(serialized: &[u8]) -> Vec<u8> {
+    structured_zstd::encoding::compress_to_vec(
+        serialized,
+        structured_zstd::encoding::CompressionLevel::from_level(3),
+    )
+}
+
+pub fn encrypt_shop_compressed_bytes(
+    compressed: &[u8],
     public_key_pem: Option<&str>,
 ) -> Result<Vec<u8>, ShopPayloadError> {
-    let serialized = serde_json::to_vec(payload)?;
-    let compressed = structured_zstd::encoding::compress_to_vec(
-        serialized.as_slice(),
-        structured_zstd::encoding::CompressionLevel::from_level(22),
-    );
     let compressed_len = compressed.len() as u64;
 
     let mut aes_key = [0_u8; 16];
     OsRng.fill_bytes(&mut aes_key);
 
-    let public_key_text = public_key_pem
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(DEFAULT_TINFOIL_PUBLIC_KEY);
-    let public_key = RsaPublicKey::from_public_key_pem(public_key_text.trim())
-        .map_err(|_| ShopPayloadError::InvalidPublicKey)?;
-    let session_key = public_key
-        .encrypt(&mut OsRng, Oaep::new::<Sha256>(), &aes_key)
-        .map_err(|_| ShopPayloadError::SessionKeyEncrypt)?;
+    let custom_key = public_key_pem
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != DEFAULT_TINFOIL_PUBLIC_KEY);
+    let session_key = if let Some(pem) = custom_key {
+        let public_key = RsaPublicKey::from_public_key_pem(pem)
+            .map_err(|_| ShopPayloadError::InvalidPublicKey)?;
+        public_key
+            .encrypt(&mut OsRng, Oaep::new::<Sha256>(), &aes_key)
+            .map_err(|_| ShopPayloadError::SessionKeyEncrypt)?
+    } else {
+        let public_key =
+            DEFAULT_TINFOIL_RSA_KEY.as_ref().ok_or(ShopPayloadError::InvalidPublicKey)?;
+        public_key
+            .encrypt(&mut OsRng, Oaep::new::<Sha256>(), &aes_key)
+            .map_err(|_| ShopPayloadError::SessionKeyEncrypt)?
+    };
 
-    let encrypted = encrypt_ecb_zero_padded(&compressed, &aes_key);
+    let encrypted = encrypt_ecb_zero_padded(compressed, &aes_key);
 
     let mut out = Vec::with_capacity(7 + 1 + session_key.len() + 8 + encrypted.len());
     out.extend_from_slice(b"TINFOIL");
@@ -160,6 +174,15 @@ pub fn encrypt_shop_payload<T: Serialize>(
     out.extend_from_slice(&compressed_len.to_le_bytes());
     out.extend_from_slice(&encrypted);
     Ok(out)
+}
+
+pub fn encrypt_shop_payload<T: Serialize>(
+    payload: &T,
+    public_key_pem: Option<&str>,
+) -> Result<Vec<u8>, ShopPayloadError> {
+    let serialized = serde_json::to_vec(payload)?;
+    let compressed = compress_shop_bytes(&serialized);
+    encrypt_shop_compressed_bytes(&compressed, public_key_pem)
 }
 
 fn encrypt_ecb_zero_padded(input: &[u8], key: &[u8; 16]) -> Vec<u8> {

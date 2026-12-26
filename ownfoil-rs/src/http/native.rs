@@ -49,58 +49,100 @@ pub async fn services_post(
     Ok(Json(json!({"success":true,"errors":[]})))
 }
 
-fn image(title: &Value, kind: &str, position: usize, size: &str) -> Value {
+fn match_slot<'a>(
+    slots: &'a [Value],
+    kind: &str,
+    position: usize,
+    source: Option<&str>,
+) -> Option<&'a Value> {
+    slots.iter().find(|slot| {
+        slot["kind"] == kind
+            && slot["position"] == position
+            && source.is_some_and(|url| {
+                slot["source"] == url
+                    || (url.starts_with("/api/media/")
+                        && url
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|filename| slot["filename"] == filename))
+            })
+    })
+}
+
+fn image(
+    title: &Value,
+    kind: &str,
+    position: usize,
+    size: &str,
+    default_local: bool,
+    media: Option<&crate::media::MediaCatalog>,
+) -> Value {
     let source = crate::media::source(title, kind, position);
-    if title["_localMediaEnabled"] == false {
+    let local_enabled =
+        title.get("_localMediaEnabled").and_then(Value::as_bool).unwrap_or(default_local);
+    if !local_enabled {
         if let Some(url) = source.filter(|url| !url.starts_with("/api/media/")) {
             return json!({"url":url,"size":size,"local":false,"width":null,"height":null});
         }
     }
-    let slot = title["_media"].as_array().and_then(|slots| {
-        slots.iter().find(|slot| {
-            slot["kind"] == kind
-                && slot["position"] == position
-                && source.is_some_and(|url| {
-                    slot["source"] == url
-                        || (url.starts_with("/api/media/")
-                            && url
-                                .rsplit('/')
-                                .next()
-                                .is_some_and(|filename| slot["filename"] == filename))
-                })
-        })
-    });
-    let filename = slot
-        .and_then(|slot| slot["filename"].as_str())
-        .map(str::to_owned)
+    let mut asset_hit: Option<(&str, u32, u32)> = None;
+    let slot = title.get("_media").and_then(Value::as_array).map_or_else(
+        || {
+            let (slots_by_title, assets) = media?;
+            if let Some(url) = source.filter(|u| u.starts_with("/api/media/")) {
+                if let Some(fname) = url.rsplit('/').next().filter(|name| {
+                    name.len() == 68
+                        && name.strip_suffix(".jpg").is_some()
+                        && name.as_bytes().iter().take(64).all(u8::is_ascii_hexdigit)
+                }) {
+                    if let Some(&(w, h)) = assets.get(&(kind.to_string(), fname.to_string())) {
+                        asset_hit = Some((fname, w, h));
+                    }
+                }
+            }
+            if asset_hit.is_some() {
+                None
+            } else {
+                title
+                    .get("titleId")
+                    .and_then(Value::as_str)
+                    .and_then(|id| slots_by_title.get(&id.to_ascii_uppercase()))
+                    .and_then(|slots| match_slot(slots, kind, position, source))
+            }
+        },
+        |slots| match_slot(slots, kind, position, source),
+    );
+    let filename = asset_hit
+        .map(|(fname, _, _)| fname.to_owned())
+        .or_else(|| slot.and_then(|slot| slot["filename"].as_str()).map(str::to_owned))
         .or_else(|| source.map(|url| format!("{}.jpg", crate::media::source_hash(url))));
     let Some(filename) = filename else { return Value::Null };
-    let (width, height) = slot.map_or((0, 0), |slot| {
-        crate::media::fit(
-            u32::try_from(slot["width"].as_u64().unwrap_or(0)).unwrap_or(0),
-            u32::try_from(slot["height"].as_u64().unwrap_or(0)).unwrap_or(0),
-            kind,
-            &size.to_ascii_lowercase(),
-        )
-    });
+    let size_lower = size.to_ascii_lowercase();
+    let (width, height) = if let Some((_, w, h)) = asset_hit {
+        crate::media::fit(w, h, kind, &size_lower)
+    } else {
+        slot.map_or((0, 0), |slot| {
+            crate::media::fit(
+                u32::try_from(slot["width"].as_u64().unwrap_or(0)).unwrap_or(0),
+                u32::try_from(slot["height"].as_u64().unwrap_or(0)).unwrap_or(0),
+                kind,
+                &size_lower,
+            )
+        })
+    };
     let url = source.filter(|url| url.starts_with("/api/media/")).map_or_else(
         || {
             format!(
-                "/api/media/{}/{kind}/{position}/{}/{filename}",
+                "/api/media/{}/{kind}/{position}/{size_lower}/{filename}",
                 title["titleId"].as_str().unwrap_or_default(),
-                size.to_ascii_lowercase()
             )
         },
         |url| {
             let parts: Vec<_> = url.split('/').collect();
             if parts.len() == 8 {
                 format!(
-                    "/api/media/{}/{}/{}/{}/{}",
-                    parts[3],
-                    parts[4],
-                    parts[5],
-                    size.to_ascii_lowercase(),
-                    parts[7]
+                    "/api/media/{}/{}/{}/{size_lower}/{}",
+                    parts[3], parts[4], parts[5], parts[7]
                 )
             } else {
                 url.to_owned()
@@ -109,7 +151,19 @@ fn image(title: &Value, kind: &str, position: usize, size: &str) -> Value {
     );
     json!({"url":url,"size":size,"local":true,"width":if width==0 {Value::Null} else {json!(width)},"height":if height==0 {Value::Null} else {json!(height)}})
 }
+
+#[cfg(test)]
 pub fn images(title: &Value, field: &str, args: &Value) -> Value {
+    images_with_local(title, field, args, true, None)
+}
+
+pub fn images_with_local(
+    title: &Value,
+    field: &str,
+    args: &Value,
+    default_local: bool,
+    media: Option<&crate::media::MediaCatalog>,
+) -> Value {
     let size = args["size"].as_str().unwrap_or("CLIENT");
     if field == "screenshots" {
         if !title["screenshots"].is_array() {
@@ -118,12 +172,12 @@ pub fn images(title: &Value, field: &str, args: &Value) -> Value {
         let count = title["screenshots"].as_array().map_or(0, Vec::len);
         return json!(
             (0..count)
-                .map(|i| image(title, "screenshot", i, size))
+                .map(|i| image(title, "screenshot", i, size, default_local, media))
                 .filter(|v| !v.is_null())
                 .collect::<Vec<_>>()
         );
     }
-    image(title, field, 0, size)
+    image(title, field, 0, size, default_local, media)
 }
 
 pub async fn media(

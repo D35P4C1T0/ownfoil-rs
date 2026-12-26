@@ -3,7 +3,7 @@ use super::{
     AppState,
     auth::extract_basic_auth,
     error::ApiError,
-    graph_data::{GraphData, select},
+    graph_data::{GraphData, select, select_titles},
 };
 use async_graphql::{
     Name, Request, Value as GqlValue,
@@ -21,7 +21,7 @@ use axum::{
 use axum_extra::extract::CookieJar;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 #[derive(Clone)]
 struct Context {
@@ -66,6 +66,50 @@ fn input_value(field: &Value) -> InputValue {
     }
     input
 }
+fn is_simple_field(owner: &str, property: &str) -> bool {
+    !matches!(owner, "Query" | "Mutation")
+        && !matches!(
+            (owner, property),
+            (
+                "Title",
+                "apps"
+                    | "availableVersions"
+                    | "availableDlc"
+                    | "ncaKey"
+                    | "icon"
+                    | "banner"
+                    | "screenshots"
+            ) | ("App", "files" | "title" | "titledb" | "versions")
+                | ("TitledbDlc", "titledb")
+                | ("File", "apps" | "library")
+                | ("Task", "children")
+        )
+}
+
+fn convert_ref<'a>(value: &'a Value, raw: &str) -> FieldValue<'a> {
+    if value.is_null() {
+        return FieldValue::NULL;
+    }
+    let raw = raw.trim_end_matches('!');
+    if let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return FieldValue::list(
+            value.as_array().into_iter().flatten().map(|v| convert_ref(v, inner)),
+        );
+    }
+    if matches!(raw, "String" | "ID" | "Boolean" | "Int" | "BigInt" | "Float") {
+        return FieldValue::value(match value {
+            Value::String(s) => GqlValue::String(s.clone()),
+            Value::Bool(b) => GqlValue::Boolean(*b),
+            Value::Number(n) => GqlValue::Number(n.clone()),
+            _ => GqlValue::Null,
+        });
+    }
+    if let Some(s) = value.as_str() {
+        return FieldValue::value(GqlValue::Enum(Name::new(s)));
+    }
+    FieldValue::borrowed_any(value)
+}
+
 fn build_schema() -> anyhow::Result<Schema> {
     let contract: Vec<Value> = serde_json::from_str(include_str!("graphql_contract.json"))?;
     let mut schema =
@@ -96,69 +140,105 @@ fn build_schema() -> anyhow::Result<Schema> {
                 let mut object =
                     Object::new(name).description(item["description"].as_str().unwrap_or_default());
                 for definition in fields {
-                    let field_name = definition["name"].as_str().unwrap_or_default().to_string();
-                    let owner = name.to_string();
-                    let property = field_name.clone();
-                    let result_type = definition["type"].as_str().unwrap_or("String").to_string();
-                    let field_type = result_type.clone();
-                    let mut field = Field::new(field_name, type_ref(&result_type), move |ctx| {
-                        let owner = owner.clone();
-                        let property = property.clone();
-                        let field_type = field_type.clone();
-                        FieldFuture::new(async move {
-                            let context = ctx.data::<Context>()?;
-                            let mut args = Value::Object(
-                                ctx.args
-                                    .iter()
-                                    .map(|(key, value)| {
-                                        Ok((key.to_string(), value.deserialize::<Value>()?))
-                                    })
-                                    .collect::<async_graphql::Result<_>>()?,
-                            );
-                            if owner == "Query" && matches!(property.as_str(), "apps" | "app") {
-                                let root = ctx.look_ahead();
-                                let items =
-                                    if property == "apps" { root.field("items") } else { root };
-                                args["_wantItems"] = json!(property == "app" || items.exists());
-                                args["_wantFiles"] = json!(items.field("files").exists());
-                                args["_wantDownloads"] = json!(
-                                    ["downloadUrl", "downloadSize", "downloadExtension", "addedAt"]
-                                        .iter()
-                                        .any(|field| items.field(field).exists())
-                                );
-                                args["_wantMedia"] =
-                                    json!(["title", "titledb"].iter().any(|parent| {
-                                        ["icon", "banner", "screenshots"]
-                                            .iter()
-                                            .any(|field| items.field(parent).field(field).exists())
-                                    }));
-                            }
-                            let parent = ctx
-                                .parent_value
-                                .try_downcast_ref::<Value>()
-                                .cloned()
-                                .unwrap_or(Value::Null);
-                            let value = resolve(context, &owner, &property, &parent, &args)
-                                .await
-                                .map_err(|e| async_graphql::Error::new(e.to_string()))?;
-                            Ok((!value.is_null()).then(|| convert(value, &field_type)))
-                        })
-                    });
-                    if let Some(args) = definition["args"].as_array() {
-                        for arg in args {
-                            field = field.argument(input_value(arg));
-                        }
-                    }
-                    if let Some(description) = definition["description"].as_str() {
-                        field = field.description(description);
-                    }
-                    object = object.field(field);
+                    object = object.field(build_object_field(name, definition));
                 }
                 schema = schema.register(object);
             }
         }
     }
     Ok(schema.finish()?)
+}
+
+fn build_object_field(name: &str, definition: &Value) -> Field {
+    let field_name = definition["name"].as_str().unwrap_or_default().to_string();
+    let owner: Arc<str> = Arc::from(name);
+    let property: Arc<str> = Arc::from(field_name.as_str());
+    let result_type = definition["type"].as_str().unwrap_or("String").to_string();
+    let field_type: Arc<str> = Arc::from(result_type.as_str());
+    let simple = is_simple_field(&owner, &property);
+    let mut field = Field::new(field_name, type_ref(&result_type), move |ctx| {
+        if simple {
+            let val = ctx
+                .parent_value
+                .try_downcast_ref::<Value>()
+                .ok()
+                .and_then(|parent| parent.get(&*property))
+                .filter(|v| !v.is_null())
+                .map(|v| convert_ref(v, &field_type));
+            return FieldFuture::Value(val);
+        }
+        if &*owner == "App" && matches!(&*property, "titledb" | "title") {
+            if let Ok(parent) = ctx.parent_value.try_downcast_ref::<Value>() {
+                if parent.get("_shallow") == Some(&Value::Bool(true))
+                    || (&*property == "title"
+                        && parent.get("_parentUnavailable") == Some(&Value::Bool(true)))
+                {
+                    return FieldFuture::Value(None);
+                }
+                let cached_key = if &*property == "titledb" { "_titledb" } else { "_title" };
+                if let Some(val) = parent.get(cached_key) {
+                    if val.is_null() {
+                        return FieldFuture::Value(None);
+                    }
+                    if val.get("_shallow") == Some(&Value::Bool(true)) {
+                        return FieldFuture::Value(Some(FieldValue::borrowed_any(val)));
+                    }
+                }
+            }
+        }
+        let owner = Arc::clone(&owner);
+        let property = Arc::clone(&property);
+        let field_type = Arc::clone(&field_type);
+        FieldFuture::new(async move {
+            const NULL: Value = Value::Null;
+            let context = ctx.data::<Context>()?;
+            let is_query_apps = &*owner == "Query" && matches!(&*property, "apps" | "app");
+            let args = if ctx.args.is_empty() && !is_query_apps {
+                Value::Null
+            } else {
+                let mut args = Value::Object(
+                    ctx.args
+                        .iter()
+                        .map(|(key, value)| Ok((key.to_string(), value.deserialize::<Value>()?)))
+                        .collect::<async_graphql::Result<_>>()?,
+                );
+                if is_query_apps {
+                    let root = ctx.look_ahead();
+                    let items = if &*property == "apps" { root.field("items") } else { root };
+                    args["_wantItems"] = json!(&*property == "app" || items.exists());
+                    args["_wantFiles"] = json!(items.field("files").exists());
+                    args["_wantTitle"] = json!(items.field("title").exists());
+                    args["_wantTitledb"] = json!(items.field("titledb").exists());
+                    args["_wantVersions"] = json!(items.field("versions").exists());
+                    args["_wantDownloads"] = json!(
+                        ["downloadUrl", "downloadSize", "downloadExtension", "addedAt"]
+                            .iter()
+                            .any(|field| items.field(field).exists())
+                    );
+                    args["_wantMedia"] = json!(["title", "titledb"].iter().any(|parent| {
+                        ["icon", "banner", "screenshots"]
+                            .iter()
+                            .any(|field| items.field(parent).field(field).exists())
+                    }));
+                }
+                args
+            };
+            let parent = ctx.parent_value.try_downcast_ref::<Value>().unwrap_or(&NULL);
+            let value = resolve(context, &owner, &property, parent, &args)
+                .await
+                .map_err(|e| async_graphql::Error::new(e.to_string()))?;
+            Ok((!value.is_null()).then(|| convert(value, &field_type)))
+        })
+    });
+    if let Some(args) = definition["args"].as_array() {
+        for arg in args {
+            field = field.argument(input_value(arg));
+        }
+    }
+    if let Some(description) = definition["description"].as_str() {
+        field = field.description(description);
+    }
+    field
 }
 use anyhow::{Context as _, bail, ensure};
 fn convert(value: Value, raw: &str) -> FieldValue<'static> {
@@ -222,10 +302,10 @@ async fn resolve(
             });
         }
         return Ok(match field {
-            "titles" => select(data.titles.clone(), args, "Title", data, true),
-            "apps" => select(data.apps.clone(), args, "App", data, true),
+            "titles" => select_titles(data, args, true),
+            "apps" => select(&data.apps, args, "App", data, true),
             "files" => select(
-                if data.can_admin { data.files.clone() } else { Vec::new() },
+                if data.can_admin { data.files.as_slice() } else { &[] },
                 args,
                 "File",
                 data,
@@ -298,11 +378,27 @@ async fn resolve(
         return Ok(Value::Null);
     }
     if owner == "Title" && matches!(field, "icon" | "banner" | "screenshots") {
-        return Ok(super::native::images(parent, field, args));
+        return Ok(super::native::images_with_local(
+            parent,
+            field,
+            args,
+            data.local_media_enabled,
+            data.media.as_ref(),
+        ));
     }
     match (owner,field) {
         ("Title","apps")=>{
-            let selected = select(data.apps.iter().filter(|a|a["titleId"]==parent["titleId"]).cloned().collect(),args,"App",data,false);
+            let selected = select(
+                data.apps
+                    .iter()
+                    .filter(|a| a["titleId"] == parent["titleId"])
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                args,
+                "App",
+                data,
+                false,
+            );
             let mut rows = selected.as_array().cloned().unwrap_or_default();
             rows.sort_by(|a,b| a["appId"].as_str().cmp(&b["appId"].as_str()).then_with(|| a["appVersion"].as_u64().cmp(&b["appVersion"].as_u64())));
             Ok(json!(rows.into_iter().map(|row| mark(row,"_parentUnavailable")).collect::<Vec<_>>()))
@@ -317,8 +413,8 @@ async fn resolve(
             let id=if parent["appType"]=="BASE" {format!("{}800",parent["titleId"].as_str().unwrap_or_default().get(..13).unwrap_or_default())}else{parent["appId"].as_str().unwrap_or_default().into()};
             let mut rows=data.apps.iter().filter(|a|a["appId"]==id).map(|a|json!({"version":a["appVersion"],"owned":a["owned"],"releaseDate":a["releaseDate"],"displayVersion":a["displayVersion"]})).collect::<Vec<_>>();rows.sort_by_key(|v|v["version"].as_u64());Ok(json!(rows))
         }
-        ("App","files")=>if data.can_admin {Ok(select(parent.get("_files").and_then(Value::as_array).unwrap_or(&data.files).iter().filter(|f|parent["_fileIds"].as_array().is_some_and(|ids|ids.contains(&f["id"]))).cloned().map(|row| mark(row,"_backlink")).collect(),args,"File",data,false))}else{Ok(Value::Null)},
-        ("File","apps")=>Ok(select(parent.get("_apps").and_then(Value::as_array).unwrap_or(&data.apps).iter().filter(|a|a["_fileIds"].as_array().is_some_and(|ids|ids.contains(&parent["id"]))).cloned().map(|row| { let row = mark(row,"_filesUnavailable"); if parent["_backlink"] == true { mark(row,"_shallow") } else { row } }).collect(),args,"App",data,false)),
+        ("App","files")=>if data.can_admin {Ok(select(parent.get("_files").and_then(Value::as_array).unwrap_or(&data.files).iter().filter(|f|parent["_fileIds"].as_array().is_some_and(|ids|ids.contains(&f["id"]))).cloned().map(|row| mark(row,"_backlink")).collect::<Vec<_>>(),args,"File",data,false))}else{Ok(Value::Null)},
+        ("File","apps")=>Ok(select(parent.get("_apps").and_then(Value::as_array).unwrap_or(&data.apps).iter().filter(|a|a["_fileIds"].as_array().is_some_and(|ids|ids.contains(&parent["id"]))).cloned().map(|row| { let row = mark(row,"_filesUnavailable"); if parent["_backlink"] == true { mark(row,"_shallow") } else { row } }).collect::<Vec<_>>(),args,"App",data,false)),
         ("File","library")=>Ok(data.libraries.iter().find(|l|l["id"].as_str().and_then(|s|s.parse::<i64>().ok())==parent["libraryId"].as_i64()).cloned().unwrap_or(Value::Null)),
         ("Task","children")=>Ok(json!(data.tasks.iter().filter(|t|t["parentId"]==parent["id"]).cloned().map(|row| mark(row,"_shallow")).collect::<Vec<_>>())),
         _=>Ok(parent[field].clone()),
@@ -455,6 +551,28 @@ pub async fn post(
 ) -> Result<Response, ApiError> {
     dispatch(state, jar, headers, request, false).await
 }
+const GRAPHIQL_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GraphiQL</title>
+  <link rel="stylesheet" href="https://unpkg.com/graphiql/graphiql.min.css" />
+</head>
+<body style="margin:0;height:100vh">
+  <div id="graphiql" style="height:100vh"></div>
+  <script crossorigin src="https://unpkg.com/react/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom/umd/react-dom.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/graphiql/graphiql.min.js"></script>
+  <script>
+    const fetcher = GraphiQL.createFetcher({ url: '/api/graphql' });
+    ReactDOM.createRoot(document.getElementById('graphiql')).render(
+      React.createElement(GraphiQL, { fetcher })
+    );
+  </script>
+</body>
+</html>"#;
+
 pub async fn get(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -463,10 +581,7 @@ pub async fn get(
 ) -> Result<Response, ApiError> {
     let Some(query) = params.get("query") else {
         graph_access(&state, &headers, &jar).await?;
-        return Ok(axum::response::Html(
-            async_graphql::http::GraphiQLSource::build().endpoint("/api/graphql").finish(),
-        )
-        .into_response());
+        return Ok(axum::response::Html(GRAPHIQL_HTML).into_response());
     };
     let mut request = Request::new(query);
     if let Some(name) = params.get("operationName") {
@@ -518,12 +633,23 @@ async fn dispatch(
                 })
         })
     });
+    let titles_only = !request.query.contains("apps")
+        && request.parsed_query().is_ok_and(|doc| {
+            doc.operations.iter().all(|(_, op)| {
+                op.node.ty == async_graphql_parser::types::OperationType::Query
+                && !op.node.selection_set.node.items.is_empty()
+                && op.node.selection_set.node.items.iter().all(|selection| {
+                    matches!(&selection.node, async_graphql_parser::types::Selection::Field(field)
+                            if matches!(field.node.name.node.as_str(), "titles" | "__typename"))
+                })
+            })
+        });
     let want_media = request.query.contains("icon")
         || request.query.contains("banner")
         || request.query.contains("screenshots");
     let sql_apps = apps_only && state.storage.is_some();
     let data = if sql_apps {
-        Ok(GraphData { can_admin, ..GraphData::default() })
+        Ok(GraphData::empty(can_admin))
     } else if let Some((stats, tasks, workers, libraries)) =
         lightweight_roots.filter(|_| state.storage.is_some())
     {
@@ -535,6 +661,8 @@ async fn dispatch(
         .await
     } else if let Some(ids) = title_ids.filter(|_| state.storage.is_some()) {
         GraphData::load_titles(&state, can_admin, ids).await
+    } else if titles_only && state.storage.is_some() {
+        GraphData::load_titles_catalog(&state, can_admin, want_media).await
     } else if apps_only {
         GraphData::load_apps(&state, can_admin).await
     } else {
@@ -556,7 +684,7 @@ async fn dispatch(
     let mut response = if unchanged {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
-        Json(result).into_response()
+        ([(axum::http::header::CONTENT_TYPE, "application/json")], encoded).into_response()
     };
     response.headers_mut().insert(
         "cache-control",

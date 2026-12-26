@@ -393,13 +393,25 @@ pub async fn start(state: AppState) -> anyhow::Result<()> {
 async fn worker(state: AppState, worker_id: usize) {
     let Some(storage) = &state.storage else { return };
     loop {
-        let settings = state.settings.read().await.clone();
-        if worker_id > settings.worker.count {
+        let (worker_count, io_limit) = {
+            let settings = state.settings.read().await;
+            (settings.worker.count, settings.worker.group_limits.get("io").copied().unwrap_or(1))
+        };
+        if worker_id > worker_count {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             continue;
         }
-        let io_limit = settings.worker.group_limits.get("io").copied().unwrap_or(1);
         let claim = storage.with_connection(move |conn| {
+            // Fast read-only pre-check avoids opening an IMMEDIATE write transaction
+            // and re-parsing 4 SQL statements every 250ms when the queue is idle.
+            let has_active: bool = conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE status IN ('pending','waiting_for_children'))",
+                )?
+                .query_row([], |r| r.get(0))?;
+            if !has_active {
+                return Ok(None);
+            }
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute("DELETE FROM tasks WHERE status IN ('pending','waiting_for_children') AND cancel_requested=1", [])?;
             settle_parents(&tx)?;
@@ -1711,6 +1723,7 @@ mod tests {
                 None,
             ),
             titles_cache: Arc::new(RwLock::new(None)),
+            shop_sections_cache: Arc::new(RwLock::new(Vec::new())),
             data_dir: dir.path().to_path_buf(),
             titledb_progress_tx: tx,
         };

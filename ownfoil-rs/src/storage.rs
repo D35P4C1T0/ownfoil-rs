@@ -17,6 +17,7 @@ use crate::catalog::{ContentFile, ContentKind, IdentifiedContent};
 #[derive(Debug, Clone)]
 pub struct Storage {
     db_path: PathBuf,
+    conn: std::sync::Arc<std::sync::Mutex<Connection>>,
 }
 
 /// One owned Control NCA's localized metadata and provenance.
@@ -151,16 +152,17 @@ impl Storage {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let db_path = path.as_ref().to_path_buf();
         let init_path = db_path.clone();
-        tokio::task::spawn_blocking(move || {
+        let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
             let mut conn = open_connection(&init_path)?;
             if table_has_column(&conn, "files", "filepath")? {
                 backup_before_migration(&init_path)?;
             }
             conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-            initialize_schema(&mut conn)
+            initialize_schema(&mut conn)?;
+            Ok(conn)
         })
         .await??;
-        Ok(Self { db_path })
+        Ok(Self { db_path, conn: std::sync::Arc::new(std::sync::Mutex::new(conn)) })
     }
 
     pub fn path(&self) -> &Path {
@@ -768,10 +770,10 @@ impl Storage {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     {
-        let db_path = self.db_path.clone();
+        let conn = std::sync::Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let mut conn = open_connection(&db_path)?;
-            f(&mut conn)
+            let mut guard = conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            f(&mut guard)
         })
         .await?
     }
@@ -845,6 +847,13 @@ fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(
         "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+    )?;
+    conn.create_scalar_function(
+        "unicode_lower",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
+            | rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|text| text.to_lowercase())),
     )?;
     Ok(conn)
 }

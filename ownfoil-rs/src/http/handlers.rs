@@ -7,7 +7,9 @@ use std::time::Duration;
 use axum::extract::{FromRequestParts, Multipart, OriginalUri, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::http::Request;
+use axum::http::StatusCode;
 use axum::http::request::Parts;
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
@@ -17,10 +19,6 @@ use axum_extra::extract::cookie::{Cookie, CookieJar};
 use futures_util::stream::StreamExt;
 use percent_encoding::percent_decode_str;
 use subtle::ConstantTimeEq;
-use tower_governor::{
-    GovernorLayer, errors::GovernorError, governor::GovernorConfigBuilder,
-    key_extractor::KeyExtractor,
-};
 use tower_http::compression::{CompressionLayer, Predicate, predicate::DefaultPredicate};
 use tracing::{debug, warn};
 
@@ -65,39 +63,63 @@ static OUTWARD_FACING_IPV4: LazyLock<Option<Ipv4Addr>> = LazyLock::new(|| {
 /// connection info is not set.
 struct PeerAddr(pub Option<SocketAddr>);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ClientKeyExtractor;
+const RATE_LIMIT_BURST: f64 = 50.0;
+const RATE_LIMIT_PER_SEC: f64 = 20.0;
+const RATE_LIMIT_MAX_KEYS: usize = 4096;
 
-impl KeyExtractor for ClientKeyExtractor {
-    type Key = String;
+#[derive(Clone, Default)]
+struct RateLimiter {
+    buckets: Arc<dashmap::DashMap<IpAddr, (f64, std::time::Instant)>>,
+}
 
-    fn extract<T>(&self, req: &Request<T>) -> Result<Self::Key, GovernorError> {
-        let ip = req
-            .extensions()
+impl RateLimiter {
+    fn extract_ip<T>(req: &Request<T>) -> IpAddr {
+        req.extensions()
             .get::<axum::extract::ConnectInfo<SocketAddr>>()
             .map(|addr| addr.ip())
             .or_else(|| req.extensions().get::<SocketAddr>().map(SocketAddr::ip))
-            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        Ok(ip.to_string())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    }
+
+    fn allow(&self, ip: IpAddr) -> bool {
+        let now = std::time::Instant::now();
+        if self.buckets.len() >= RATE_LIMIT_MAX_KEYS && !self.buckets.contains_key(&ip) {
+            self.buckets.retain(|_, (_, last)| now.duration_since(*last) < Duration::from_secs(60));
+            if self.buckets.len() >= RATE_LIMIT_MAX_KEYS {
+                self.buckets.clear();
+            }
+        }
+        let mut entry = self.buckets.entry(ip).or_insert((RATE_LIMIT_BURST, now));
+        let (tokens, last) = entry.value_mut();
+        let elapsed = now.saturating_duration_since(*last).as_secs_f64();
+        *tokens = elapsed.mul_add(RATE_LIMIT_PER_SEC, *tokens).min(RATE_LIMIT_BURST);
+        *last = now;
+        let allowed = if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            true
+        } else {
+            false
+        };
+        drop(entry);
+        allowed
     }
 }
 
-#[cfg(test)]
-mod rate_limit_tests {
-    use super::*;
-
-    #[test]
-    fn forwarded_headers_cannot_choose_the_client_key() -> anyhow::Result<()> {
-        let mut request = Request::builder()
-            .header("X-Forwarded-For", "203.0.113.1")
-            .header("X-Real-IP", "203.0.113.2")
-            .body(())?;
-        request
-            .extensions_mut()
-            .insert(axum::extract::ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1234))));
-        assert_eq!(ClientKeyExtractor.extract(&request)?, "192.0.2.1");
-        Ok(())
+async fn rate_limit_middleware(
+    State(limiter): State<RateLimiter>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let ip = RateLimiter::extract_ip(&req);
+    if !limiter.allow(ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(axum::http::header::RETRY_AFTER, "1")],
+            "Too Many Requests",
+        )
+            .into_response();
     }
+    next.run(req).await
 }
 
 impl<S> FromRequestParts<S> for PeerAddr
@@ -121,8 +143,8 @@ use super::responses::{
     CatalogResponse, HealthResponse, SavesListResponse, SearchQuery, SearchResponse,
     SectionsResponse, ShopRootResponse, ShopSectionsQuery, build_catalog_response,
     build_shop_root_files, build_shop_sections_payload, build_upstream_titles_response,
-    catalog_sections, map_file_error, map_shop_files, map_to_entries, respond_with_shop_payload,
-    static_png_response,
+    catalog_sections, map_file_error, map_shop_files, map_to_entries, respond_with_shop_bytes,
+    respond_with_shop_payload, static_png_response,
 };
 use super::state::AppState;
 
@@ -148,15 +170,7 @@ impl Predicate for ShopCompressionPredicate {
 
 /// Build the Axum router with all routes, layers (rate limit, request ID, trace), and state.
 pub fn router(state: AppState) -> Router {
-    let governor_conf = GovernorConfigBuilder::default()
-        .per_millisecond(50)
-        .burst_size(50)
-        .key_extractor(ClientKeyExtractor)
-        .finish()
-        .map(Arc::new);
-    if governor_conf.is_none() {
-        warn!("governor config invalid; rate limiting disabled");
-    }
+    let limiter = RateLimiter::default();
     let app = Router::new()
         .route("/", get(shop_root).options(super::native::handshake))
         .route("/health", get(health))
@@ -223,23 +237,17 @@ pub fn router(state: AppState) -> Router {
         .route("/api/settings/titledb/test", get(titledb_test_connectivity))
         .route("/{*path}", get(shop_root).head(shop_root));
 
-    let app = app
-        .layer(tower_http::request_id::SetRequestIdLayer::new(
-            axum::http::header::HeaderName::from_static("x-request-id"),
-            tower_http::request_id::MakeRequestUuid,
-        ))
-        .layer(tower_http::request_id::PropagateRequestIdLayer::new(
-            axum::http::header::HeaderName::from_static("x-request-id"),
-        ))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
-        .layer(CompressionLayer::new().compress_when(ShopCompressionPredicate::default()))
-        .with_state(state);
-
-    if let Some(governor_conf) = governor_conf {
-        app.layer(GovernorLayer::new(governor_conf))
-    } else {
-        app
-    }
+    app.layer(tower_http::request_id::SetRequestIdLayer::new(
+        axum::http::header::HeaderName::from_static("x-request-id"),
+        tower_http::request_id::MakeRequestUuid,
+    ))
+    .layer(tower_http::request_id::PropagateRequestIdLayer::new(
+        axum::http::header::HeaderName::from_static("x-request-id"),
+    ))
+    .layer(tower_http::trace::TraceLayer::new_for_http())
+    .layer(CompressionLayer::new().compress_when(ShopCompressionPredicate::default()))
+    .layer(middleware::from_fn_with_state(limiter, rate_limit_middleware))
+    .with_state(state)
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -252,18 +260,38 @@ pub(super) fn html_page(template: &str) -> Response {
 }
 
 async fn admin_page(state: &AppState) -> Response {
-    let files = state.catalog.read().await.files().to_vec();
-    let payload = build_shop_sections_payload(&files, 1, &state.titledb).await;
-    let icon = payload
-        .sections
-        .first()
-        .and_then(|section| section.items.first())
-        .map(|item| item.icon_url.as_str())
-        .filter(|url| url.starts_with("https://") || url.starts_with('/'))
-        .map_or_else(String::new, |url| {
-            let url = url.replace('&', "&amp;").replace('"', "&quot;");
-            format!(r#"<link rel="preload" href="{url}" as="image" fetchpriority="high">"#)
-        });
+    // Only need the first displayed item's icon URL for LCP preload; avoid building full sections.
+    let first_tid = {
+        let catalog = state.catalog.read().await;
+        let files = catalog.files();
+        let top_base = files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| matches!(f.kind, ContentKind::Base | ContentKind::Unknown))
+            .max_by_key(|(i, f)| if f.id == 0 { *i + 1 } else { f.id })
+            .map(|(_, f)| f);
+        let chosen = top_base.or_else(|| files.iter().min_by_key(|f| f.name.to_lowercase()));
+        let tid = chosen
+            .and_then(|f| super::responses::derive_base_title_id(f.kind, f.title_id.as_deref()));
+        drop(catalog);
+        tid
+    };
+    let icon_url = if let Some(tid) = first_tid {
+        state
+            .titledb
+            .lookup_summary(&tid)
+            .await
+            .and_then(|info| info.icon_url)
+            .unwrap_or_else(|| super::responses::shop_icon_url(&tid))
+    } else {
+        String::new()
+    };
+    let icon = if icon_url.starts_with("https://") || icon_url.starts_with('/') {
+        let url = icon_url.replace('&', "&amp;").replace('"', "&quot;");
+        format!(r#"<link rel="preload" href="{url}" as="image" fetchpriority="high">"#)
+    } else {
+        String::new()
+    };
     html_page(&include_str!("admin.html").replace("<!--lcp-->", &icon))
 }
 
@@ -581,11 +609,11 @@ async fn titles_upstream(
     State(state): State<AppState>,
     jar: CookieJar,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     ensure_authorized(&state, &headers, session_token(&jar)).await?;
-    let files = state.catalog.read().await.files().to_vec();
+    let files = state.catalog.read().await.files_arc();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for file in &files {
+    for file in files.as_ref() {
         file.id.hash(&mut hasher);
         file.library_root.hash(&mut hasher);
         file.relative_path.hash(&mut hasher);
@@ -600,11 +628,14 @@ async fn titles_upstream(
     if let Some((_, cached)) =
         state.titles_cache.read().await.as_ref().filter(|(key, _)| *key == cache_key)
     {
-        return Ok(Json(cached.clone()));
+        return Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], cached.clone())
+            .into_response());
     }
     let response = build_upstream_titles_response(&files, &state.titledb).await;
-    *state.titles_cache.write().await = Some((cache_key, response.clone()));
-    Ok(Json(response))
+    let encoded =
+        bytes::Bytes::from(serde_json::to_vec(&response).map_err(|_| ApiError::Internal)?);
+    *state.titles_cache.write().await = Some((cache_key, encoded.clone()));
+    Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], encoded).into_response())
 }
 
 async fn setup_info(
@@ -658,13 +689,71 @@ async fn shop_sections(
         } else {
             query.limit.unwrap_or(50).max(1)
         };
-        (catalog.files().to_vec(), limit)
+        (catalog.files_arc(), limit)
     };
-    let payload = build_shop_sections_payload(&files, limit, &state.titledb).await;
-    debug!(limit, sections = payload.sections.len(), "shop sections requested");
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    limit.hash(&mut hasher);
+    for file in files.as_ref() {
+        file.id.hash(&mut hasher);
+        file.name.hash(&mut hasher);
+        file.library_root.hash(&mut hasher);
+        file.relative_path.hash(&mut hasher);
+        file.size.hash(&mut hasher);
+        file.title_id.hash(&mut hasher);
+        file.version.hash(&mut hasher);
+        file.kind.hash(&mut hasher);
+        file.identified_contents.hash(&mut hasher);
+    }
+    state.titledb.generation().hash(&mut hasher);
+    let cache_key = hasher.finish();
+
     let shop = state.shop.read().await.clone();
     let client = identify_client(&headers);
-    respond_with_shop_payload(&payload, &shop_for_client(&shop, client))
+    let effective_shop = shop_for_client(&shop, client);
+    let need_encrypted = effective_shop.effective_encrypt();
+
+    let cached = {
+        let cache = state.shop_sections_cache.read().await;
+        cache
+            .iter()
+            .find(|(key, _, _)| *key == cache_key)
+            .map(|(_, json, zstd)| (json.clone(), zstd.clone()))
+    };
+    let (json_bytes, compressed) = if let Some((json_bytes, zstd)) = cached {
+        if need_encrypted && zstd.is_none() {
+            let compressed = bytes::Bytes::from(crate::shop::compress_shop_bytes(&json_bytes));
+            let mut cache = state.shop_sections_cache.write().await;
+            if let Some(entry) = cache.iter_mut().find(|(key, _, _)| *key == cache_key) {
+                entry.2 = Some(compressed.clone());
+            }
+            drop(cache);
+            (json_bytes, Some(compressed))
+        } else {
+            (json_bytes, zstd)
+        }
+    } else {
+        let payload = build_shop_sections_payload(&files, limit, &state.titledb).await;
+        debug!(limit, sections = payload.sections.len(), "shop sections requested");
+        let json_bytes =
+            bytes::Bytes::from(serde_json::to_vec(&payload).map_err(|_| ApiError::Internal)?);
+        let compressed = need_encrypted
+            .then(|| bytes::Bytes::from(crate::shop::compress_shop_bytes(&json_bytes)));
+        let mut cache = state.shop_sections_cache.write().await;
+        if let Some(entry) = cache.iter_mut().find(|(key, _, _)| *key == cache_key) {
+            entry.1 = json_bytes.clone();
+            if compressed.is_some() {
+                entry.2.clone_from(&compressed);
+            }
+        } else {
+            if cache.len() >= 4 {
+                cache.remove(0);
+            }
+            cache.push((cache_key, json_bytes.clone(), compressed.clone()));
+        }
+        drop(cache);
+        (json_bytes, compressed)
+    };
+    respond_with_shop_bytes(json_bytes, compressed.as_deref(), &effective_shop)
 }
 
 async fn section_entries(
@@ -1863,4 +1952,22 @@ async fn settings_refresh(
     ensure_same_origin(&headers)?;
     state.titledb.refresh();
     Ok(Json(serde_json::json!({ "success": true })))
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+
+    #[test]
+    fn forwarded_headers_cannot_choose_the_client_key() -> anyhow::Result<()> {
+        let mut request = Request::builder()
+            .header("X-Forwarded-For", "203.0.113.1")
+            .header("X-Real-IP", "203.0.113.2")
+            .body(())?;
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1234))));
+        assert_eq!(RateLimiter::extract_ip(&request), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        Ok(())
+    }
 }

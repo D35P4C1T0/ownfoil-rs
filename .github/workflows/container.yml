@@ -48,6 +48,9 @@ jobs:
       - name: Normalize image name
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - name: Install cross
         run: |
           curl --fail --location --output cross.tar.gz \
@@ -55,6 +58,8 @@ jobs:
           tar -xzf cross.tar.gz
           chmod 0755 cross
       - name: Cross-compile static binary
+        env:
+          CARGO_INCREMENTAL: 0
         run: ./cross build --locked --release --target '${{ matrix.target }}' -p ownfoil-rs
       - name: Stage binary
         run: |

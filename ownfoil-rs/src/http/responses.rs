@@ -250,13 +250,45 @@ pub fn respond_with_shop_payload<T: Serialize>(
     let (body, encrypted) = if shop.effective_encrypt() {
         let bytes = encrypt_shop_payload(payload, Some(shop.public_key_pem()))
             .map_err(|_| ApiError::Internal)?;
-        (bytes, true)
+        (Body::from(bytes), true)
     } else {
         let bytes = serde_json::to_vec(payload).map_err(|_| ApiError::Internal)?;
-        (bytes, false)
+        (Body::from(bytes), false)
     };
 
-    let mut response = Response::new(Body::from(body));
+    let mut response = Response::new(body);
+    let content_type = if encrypted {
+        HeaderValue::from_static("application/octet-stream")
+    } else {
+        HeaderValue::from_static("application/json")
+    };
+    response.headers_mut().insert(CONTENT_TYPE, content_type);
+    Ok(response)
+}
+
+pub fn respond_with_shop_bytes(
+    json_bytes: bytes::Bytes,
+    compressed: Option<&[u8]>,
+    shop: &ShopConfig,
+) -> Result<Response, ApiError> {
+    let (body, encrypted) = if shop.effective_encrypt() {
+        let encrypted_bytes = compressed
+            .map_or_else(
+                || {
+                    let zstd = crate::shop::compress_shop_bytes(&json_bytes);
+                    crate::shop::encrypt_shop_compressed_bytes(&zstd, Some(shop.public_key_pem()))
+                },
+                |zstd| {
+                    crate::shop::encrypt_shop_compressed_bytes(zstd, Some(shop.public_key_pem()))
+                },
+            )
+            .map_err(|_| ApiError::Internal)?;
+        (Body::from(encrypted_bytes), true)
+    } else {
+        (Body::from(json_bytes), false)
+    };
+
+    let mut response = Response::new(body);
     let content_type = if encrypted {
         HeaderValue::from_static("application/octet-stream")
     } else {
@@ -290,7 +322,7 @@ pub async fn build_shop_sections_payload(
         .chain(dlc_items_full.iter())
         .cloned()
         .collect();
-    all_items.sort_by_key(|item| item.name.to_lowercase());
+    all_items.sort_by_cached_key(|item| item.name.to_lowercase());
     let all_total = all_items.len();
 
     let new_items = base_items.iter().take(limit).cloned().collect::<Vec<_>>();
@@ -400,27 +432,29 @@ pub async fn build_upstream_titles_response(
     }
 
     let mut games = Vec::with_capacity(selected.len());
+    let mut lookup_ids = std::collections::HashSet::with_capacity(selected.len() * 2);
+    for file in selected.values() {
+        let app_id = file.title_id.clone().unwrap_or_else(|| file.name.clone());
+        let base_id = derive_base_title_id(file.kind, file.title_id.as_deref())
+            .unwrap_or_else(|| app_id.clone());
+        lookup_ids.insert(app_id);
+        lookup_ids.insert(base_id);
+    }
+    let summary_map =
+        titledb.lookup_summary_many(&lookup_ids.into_iter().collect::<Vec<_>>()).await;
+
     for file in selected.into_values() {
         let app_id = file.title_id.clone().unwrap_or_else(|| file.name.clone());
         let base_id = derive_base_title_id(file.kind, file.title_id.as_deref())
             .unwrap_or_else(|| app_id.clone());
-        let metadata = titledb.lookup(&app_id).await;
-        let base_metadata = if file.kind == ContentKind::Dlc {
-            titledb.lookup(&base_id).await
-        } else {
-            metadata.clone()
-        };
-        let name = metadata
-            .as_ref()
-            .and_then(|info| info.name.clone())
-            .unwrap_or_else(|| file.name.clone());
-        let title_name = base_metadata
-            .as_ref()
-            .and_then(|info| info.name.clone())
-            .unwrap_or_else(|| name.clone());
-        let icon = metadata.as_ref().and_then(|info| info.icon_url.clone()).unwrap_or_default();
+        let metadata = summary_map.get(&app_id);
+        let base_metadata =
+            if file.kind == ContentKind::Dlc { summary_map.get(&base_id) } else { metadata };
+        let name = metadata.and_then(|info| info.name.clone()).unwrap_or_else(|| file.name.clone());
+        let title_name =
+            base_metadata.and_then(|info| info.name.clone()).unwrap_or_else(|| name.clone());
+        let icon = metadata.and_then(|info| info.icon_url.clone()).unwrap_or_default();
         let banner = metadata
-            .as_ref()
             .and_then(|info| info.banner_url.clone())
             .unwrap_or_else(|| "//placehold.it/400x200".to_string());
         let versions = if file.kind == ContentKind::Dlc {
@@ -511,7 +545,7 @@ pub async fn build_upstream_titles_response(
                     == Some(base_id.as_str())
         });
         if !has_base_entry {
-            let metadata = titledb.lookup(&base_id).await;
+            let metadata = titledb.lookup_summary(&base_id).await;
             let name = metadata
                 .as_ref()
                 .and_then(|info| info.name.clone())
@@ -566,8 +600,8 @@ pub async fn build_upstream_titles_response(
             }) {
                 continue;
             }
-            let metadata = titledb.lookup(&dlc.title_id).await;
-            let title_metadata = titledb.lookup(&base_id).await;
+            let metadata = titledb.lookup_summary(&dlc.title_id).await;
+            let title_metadata = titledb.lookup_summary(&base_id).await;
             let version = dlc.version.unwrap_or(0);
             games.push(serde_json::json!({
                 "id": dlc.title_id,
@@ -611,9 +645,7 @@ async fn resolve_title_map(
         .into_iter()
         .collect();
 
-    let results = futures_util::future::join_all(ids.iter().map(|id| titledb.lookup(id))).await;
-
-    ids.into_iter().zip(results).filter_map(|(id, info)| info.map(|i| (id, i))).collect()
+    titledb.lookup_summary_many(&ids).await
 }
 
 fn collect_base_items(
@@ -728,7 +760,7 @@ fn shop_game_url(file_id: usize, filename: &str) -> String {
     format!("/api/get_game/{file_id}#{filename}")
 }
 
-fn shop_icon_url(title_id: &str) -> String {
+pub(super) fn shop_icon_url(title_id: &str) -> String {
     format!("/api/shop/icon/{title_id}.png")
 }
 
