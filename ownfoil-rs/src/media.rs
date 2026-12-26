@@ -317,12 +317,18 @@ pub async fn download(
     let filename = format!("{}.jpg", source_hash(url));
     let original = state.data_dir.join("media").join(kind).join("original").join(&filename);
     if let Ok(bytes) = tokio::fs::read(&original).await {
+        if image::guess_format(&bytes)? != image::ImageFormat::Jpeg {
+            return Ok(false);
+        }
         ingest(state, title, kind, position, url, &bytes).await?;
         return Ok(true);
     }
     // Retain the preexisting source cache and native URLs during migration.
     let legacy = state.data_dir.join("media").join("source").join(&filename);
     if let Ok(bytes) = tokio::fs::read(&legacy).await {
+        if image::guess_format(&bytes)? != image::ImageFormat::Jpeg {
+            return Ok(false);
+        }
         ingest(state, title, kind, position, url, &bytes).await?;
         return Ok(true);
     }

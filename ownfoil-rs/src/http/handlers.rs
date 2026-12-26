@@ -631,18 +631,12 @@ async fn titles_upstream(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     ensure_authorized(&state, &headers, session_token(&jar)).await?;
-    let files = state.catalog.read().await.files_arc();
+    let (files, catalog_fp) = {
+        let catalog = state.catalog.read().await;
+        (catalog.files_arc(), catalog.fingerprint())
+    };
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for file in files.as_ref() {
-        file.id.hash(&mut hasher);
-        file.library_root.hash(&mut hasher);
-        file.relative_path.hash(&mut hasher);
-        file.size.hash(&mut hasher);
-        file.title_id.hash(&mut hasher);
-        file.version.hash(&mut hasher);
-        file.kind.hash(&mut hasher);
-        file.identified_contents.hash(&mut hasher);
-    }
+    catalog_fp.hash(&mut hasher);
     state.titledb.generation().hash(&mut hasher);
     let cache_key = hasher.finish();
     if let Some((_, cached)) =
@@ -702,28 +696,18 @@ async fn shop_sections(
 ) -> Result<Response, ApiError> {
     ensure_authorized(&state, &headers, session_token(&jar)).await?;
 
-    let (files, limit) = {
+    let (files, catalog_fp, limit) = {
         let catalog = state.catalog.read().await;
         let limit = if is_cyberfoil_request(&headers) {
             catalog.files().len().max(1)
         } else {
             query.limit.unwrap_or(50).max(1)
         };
-        (catalog.files_arc(), limit)
+        (catalog.files_arc(), catalog.fingerprint(), limit)
     };
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     limit.hash(&mut hasher);
-    for file in files.as_ref() {
-        file.id.hash(&mut hasher);
-        file.name.hash(&mut hasher);
-        file.library_root.hash(&mut hasher);
-        file.relative_path.hash(&mut hasher);
-        file.size.hash(&mut hasher);
-        file.title_id.hash(&mut hasher);
-        file.version.hash(&mut hasher);
-        file.kind.hash(&mut hasher);
-        file.identified_contents.hash(&mut hasher);
-    }
+    catalog_fp.hash(&mut hasher);
     state.titledb.generation().hash(&mut hasher);
     let cache_key = hasher.finish();
 
@@ -1938,6 +1922,22 @@ async fn titledb_progress_sse(
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
 }
 
+pub(super) fn titledb_connectivity_urls(config: &TitleDbConfig) -> Vec<(&'static str, String)> {
+    let region = &config.region;
+    let lang = &config.language;
+    // jsDelivr enforces a 20 MB limit on GitHub files, which regional .json.zst archives exceed.
+    let borntohonk_raw_url = format!(
+        "https://raw.githubusercontent.com/borntohonk/titledb/master/{region}.{lang}.json.zst"
+    );
+    let mut urls = vec![("borntohonk_raw", borntohonk_raw_url)];
+    if let Some(u) = &config.url_override {
+        if crate::titledb::validate_outbound_url(u).is_ok() {
+            urls.push(("url_override", u.clone()));
+        }
+    }
+    urls
+}
+
 async fn titledb_test_connectivity(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -1946,24 +1946,7 @@ async fn titledb_test_connectivity(
     ensure_access(&state, &headers, session_token(&jar), Access::Admin).await?;
     ensure_same_origin(&headers)?;
     let config = state.titledb.config().await;
-    let region = &config.region;
-    let lang = &config.language;
-
-    let borntohonk_raw_url = format!(
-        "https://raw.githubusercontent.com/borntohonk/titledb/master/{region}.{lang}.json.zst"
-    );
-    let borntohonk_jsdelivr_url =
-        format!("https://cdn.jsdelivr.net/gh/borntohonk/titledb@master/{region}.{lang}.json.zst");
-
-    let mut urls: Vec<(&str, String)> = vec![
-        ("borntohonk_raw", borntohonk_raw_url),
-        ("borntohonk_jsdelivr", borntohonk_jsdelivr_url),
-    ];
-    if let Some(u) = &config.url_override {
-        if crate::titledb::validate_outbound_url(u).is_ok() {
-            urls.push(("url_override", u.clone()));
-        }
-    }
+    let urls = titledb_connectivity_urls(&config);
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -2001,7 +1984,7 @@ async fn titledb_test_connectivity(
 
     Ok(Json(serde_json::json!({
         "results": results,
-        "hint": "If DNS/network errors, try whitelisting: raw.githubusercontent.com, cdn.jsdelivr.net. jsDelivr often bypasses filters."
+        "hint": "If DNS/network errors occur, allow outbound HTTPS to raw.githubusercontent.com."
     })))
 }
 

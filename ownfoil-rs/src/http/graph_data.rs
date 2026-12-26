@@ -1203,9 +1203,10 @@ enum SortKey {
     Str(String),
 }
 
-enum TieKey {
+enum TieKey<'a> {
     U64(u64),
-    Str(String),
+    Borrowed(&'a str),
+    Owned(String),
 }
 
 fn sort_key_from_value(v: &Value) -> SortKey {
@@ -1386,8 +1387,16 @@ pub fn select_titles(data: &GraphData, args: &Value, paginate: bool) -> Value {
         let single_name_contains = name_contains.is_some()
             && compiled_filter.len() == 1
             && compiled_filter[0].ops.len() == 1;
+        // A non-hex `search` string can never match a 16-char hex `titleId`, so we can
+        // sweep the flat lowercased names buffer via SIMD `memmem` instead of all 30k rows.
+        let search_name_only = name_contains.is_none()
+            && search_lower.as_deref().is_some_and(|s| {
+                !s.is_empty() && !s.contains('\0') && !s.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+        let sweep_needle =
+            name_contains.or_else(|| search_name_only.then_some(search_lower.as_deref()).flatten());
         let has_overlays = !catalog.overlays.is_empty();
-        if let Some(needle) = name_contains {
+        if let Some(needle) = sweep_needle {
             for idx in catalog.base_names_lower.find_indices(needle) {
                 if has_overlays && catalog.is_overlaid(idx) {
                     continue;
@@ -1399,17 +1408,20 @@ pub fn select_titles(data: &GraphData, args: &Value, paginate: bool) -> Value {
                     continue;
                 }
                 if !single_name_contains
+                    && !compiled_filter.is_empty()
                     && !base_title_matches(catalog, &data.ownership, idx, &compiled_filter)
                 {
                     continue;
                 }
-                if let Some(search) = search_lower.as_deref() {
-                    let name_hit = catalog.base_names[idx]
-                        .as_deref()
-                        .is_some_and(|n| contains_ignore_case(n, search));
-                    let id_hit = contains_ignore_case(&catalog.base_title_ids[idx], search);
-                    if !name_hit && !id_hit {
-                        continue;
+                if !search_name_only {
+                    if let Some(search) = search_lower.as_deref() {
+                        let name_hit = catalog.base_names[idx]
+                            .as_deref()
+                            .is_some_and(|n| contains_ignore_case(n, search));
+                        let id_hit = contains_ignore_case(&catalog.base_title_ids[idx], search);
+                        if !name_hit && !id_hit {
+                            continue;
+                        }
                     }
                 }
                 filtered_refs.push(&catalog.base[idx]);
@@ -1665,7 +1677,7 @@ fn finish_select<'a>(
     };
     let desc = args["orderBy"]["direction"] == "DESC";
 
-    let mut keyed: Vec<(SortKey, TieKey, usize)> = rows
+    let mut keyed: Vec<(SortKey, TieKey<'_>, usize)> = rows
         .iter()
         .enumerate()
         .map(|(idx, row)| {
@@ -1689,19 +1701,27 @@ fn finish_select<'a>(
             } else {
                 sort_key_from_value(row.get(key).unwrap_or(&NULL))
             };
+            let tie_val = row.get(default_key).unwrap_or(&NULL);
             let tie_key = if default_key == "id" {
-                row.get(default_key)
-                    .and_then(Value::as_str)
-                    .and_then(|id| id.parse::<u64>().ok())
-                    .map_or_else(|| TieKey::Str(row[default_key].to_string()), TieKey::U64)
+                tie_val.as_str().and_then(|id| id.parse::<u64>().ok()).map_or_else(
+                    || {
+                        tie_val
+                            .as_str()
+                            .map_or_else(|| TieKey::Owned(tie_val.to_string()), TieKey::Borrowed)
+                    },
+                    TieKey::U64,
+                )
             } else {
-                TieKey::Str(row[default_key].to_string())
+                tie_val
+                    .as_str()
+                    .map_or_else(|| TieKey::Owned(tie_val.to_string()), TieKey::Borrowed)
             };
             (sort_key, tie_key, idx)
         })
         .collect();
 
-    keyed.sort_by(|(ak, at, _), (bk, bt, _)| {
+    let cmp_keyed = |(ak, at, ai): &(SortKey, TieKey<'_>, usize),
+                     (bk, bt, bi): &(SortKey, TieKey<'_>, usize)| {
         let a_null = matches!(ak, SortKey::Null);
         let b_null = matches!(bk, SortKey::Null);
         let nulls = a_null.cmp(&b_null);
@@ -1712,13 +1732,20 @@ fn finish_select<'a>(
         if desc {
             order = order.reverse();
         }
-        order.then_with(|| match (at, bt) {
-            (TieKey::U64(a), TieKey::U64(b)) => a.cmp(b),
-            (TieKey::Str(a), TieKey::Str(b)) => a.cmp(b),
-            (TieKey::U64(a), TieKey::Str(b)) => format!("\"{a}\"").cmp(b),
-            (TieKey::Str(a), TieKey::U64(b)) => a.cmp(&format!("\"{b}\"")),
-        })
-    });
+        order
+            .then_with(|| match (at, bt) {
+                (TieKey::U64(a), TieKey::U64(b)) => a.cmp(b),
+                (TieKey::Borrowed(a), TieKey::Borrowed(b)) => a.cmp(b),
+                (TieKey::Owned(a), TieKey::Owned(b)) => a.cmp(b),
+                (TieKey::Borrowed(a), TieKey::Owned(b)) => format!("\"{a}\"").cmp(b),
+                (TieKey::Owned(a), TieKey::Borrowed(b)) => a.cmp(&format!("\"{b}\"")),
+                (TieKey::U64(a), TieKey::Borrowed(b)) => a.to_string().as_str().cmp(*b),
+                (TieKey::Borrowed(a), TieKey::U64(b)) => (*a).cmp(b.to_string().as_str()),
+                (TieKey::U64(a), TieKey::Owned(b)) => format!("\"{a}\"").cmp(b),
+                (TieKey::Owned(a), TieKey::U64(b)) => a.cmp(&format!("\"{b}\"")),
+            })
+            .then_with(|| ai.cmp(bi))
+    };
 
     let attach_ownership = |mut val: Value| {
         if kind == "Title" && !data.ownership.is_empty() {
@@ -1736,6 +1763,7 @@ fn finish_select<'a>(
     };
 
     if !paginate {
+        keyed.sort_by(cmp_keyed);
         let out: Vec<Value> = keyed
             .into_iter()
             .map(|(_, _, idx)| attach_ownership(rows[idx].clone().into_owned()))
@@ -1749,13 +1777,27 @@ fn finish_select<'a>(
     )
     .unwrap_or(100);
     let page = usize::try_from(args["page"].as_i64().unwrap_or(1).max(1)).unwrap_or(usize::MAX);
-    let items: Vec<Value> = keyed
-        .into_iter()
-        .skip(page.saturating_sub(1).saturating_mul(size))
-        .take(size)
-        .map(|(_, _, idx)| attach_ownership(rows[idx].clone().into_owned()))
-        .collect();
-    // Avoid unused mut warning when rows is only indexed.
+    let start = page.saturating_sub(1).saturating_mul(size);
+    let items: Vec<Value> = if start >= total {
+        Vec::new()
+    } else {
+        let end = start.saturating_add(size).min(total);
+        // Partial selection avoids O(N log N) sorting over all 30k catalogue rows for one page.
+        if end < total {
+            keyed.select_nth_unstable_by(end, cmp_keyed);
+        }
+        let prefix = &mut keyed[..end];
+        if start > 0 && start < end {
+            prefix.select_nth_unstable_by(start, cmp_keyed);
+            prefix[start..].sort_by(cmp_keyed);
+        } else {
+            prefix.sort_by(cmp_keyed);
+        }
+        prefix[start..]
+            .iter()
+            .map(|(_, _, idx)| attach_ownership(rows[*idx].clone().into_owned()))
+            .collect()
+    };
     let _ = &mut rows;
     json!({"total":total,"items":items})
 }

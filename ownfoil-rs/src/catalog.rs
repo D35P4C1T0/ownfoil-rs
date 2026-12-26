@@ -74,6 +74,7 @@ pub struct TitleVersions {
 pub struct Catalog {
     files: Arc<Vec<ContentFile>>,
     titles: BTreeMap<String, Vec<usize>>,
+    fingerprint: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -103,13 +104,29 @@ impl Catalog {
         });
 
         let mut titles: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
         for (idx, file) in files.iter().enumerate() {
+            use std::hash::Hash;
+            file.id.hash(&mut hasher);
+            file.name.hash(&mut hasher);
+            file.library_root.hash(&mut hasher);
+            file.relative_path.hash(&mut hasher);
+            file.size.hash(&mut hasher);
+            file.title_id.hash(&mut hasher);
+            file.version.hash(&mut hasher);
+            file.kind.hash(&mut hasher);
+            file.identified_contents.hash(&mut hasher);
             if let Some(title_id) = &file.title_id {
                 titles.entry(title_id.clone()).or_default().push(idx);
             }
         }
+        let fingerprint = std::hash::Hasher::finish(&hasher);
 
-        Self { files: Arc::new(files), titles }
+        Self { files: Arc::new(files), titles, fingerprint }
+    }
+
+    pub const fn fingerprint(&self) -> u64 {
+        self.fingerprint
     }
 
     pub fn files(&self) -> &[ContentFile] {

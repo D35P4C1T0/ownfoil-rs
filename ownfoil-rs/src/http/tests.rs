@@ -2011,6 +2011,28 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn titledb_connectivity_urls_exclude_oversized_jsdelivr() {
+        let mut config = crate::config::TitleDbConfig {
+            region: "US".into(),
+            language: "en".into(),
+            url_override: None,
+            ..Default::default()
+        };
+        let urls = crate::http::handlers::titledb_connectivity_urls(&config);
+        assert_eq!(
+            urls,
+            vec![(
+                "borntohonk_raw",
+                "https://raw.githubusercontent.com/borntohonk/titledb/master/US.en.json.zst".into()
+            )]
+        );
+        config.url_override = Some("https://example.com/titledb.zip".into());
+        let with_override = crate::http::handlers::titledb_connectivity_urls(&config);
+        assert_eq!(with_override.len(), 2);
+        assert_eq!(with_override[1].0, "url_override");
+    }
+
     include!("native_tests.rs");
     include!("sphaira_parity_tests.rs");
 }

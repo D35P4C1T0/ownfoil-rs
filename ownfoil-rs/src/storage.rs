@@ -869,7 +869,24 @@ fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
         1,
         rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
             | rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-        |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|text| text.to_lowercase())),
+        |ctx| match ctx.get_raw(0) {
+            rusqlite::types::ValueRef::Null => Ok(rusqlite::types::Value::Null),
+            rusqlite::types::ValueRef::Text(bytes) => {
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                let lowered =
+                    if text.is_ascii() { text.to_ascii_lowercase() } else { text.to_lowercase() };
+                Ok(rusqlite::types::Value::Text(lowered))
+            }
+            other => {
+                let text: Option<String> = match other {
+                    rusqlite::types::ValueRef::Integer(n) => Some(n.to_string()),
+                    rusqlite::types::ValueRef::Real(n) => Some(n.to_string()),
+                    _ => None,
+                };
+                Ok(text.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text))
+            }
+        },
     )?;
     Ok(conn)
 }
@@ -915,7 +932,12 @@ fn initialize_schema(conn: &mut Connection) -> Result<()> {
     } else {
         create_schema(conn)?;
     }
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS apps_title_owned ON apps(title_id,app_id,owned); CREATE INDEX IF NOT EXISTS apps_id_owned_version ON apps(app_id,owned,app_version); CREATE INDEX IF NOT EXISTS app_files_file_app ON app_files(file_id,app_id);")?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS apps_title_owned ON apps(title_id,app_id,owned); \
+         CREATE INDEX IF NOT EXISTS apps_id_owned_version ON apps(app_id,owned,app_version); \
+         CREATE INDEX IF NOT EXISTS apps_owned_utype_appid ON apps(owned,upper(app_type),app_id,CAST(app_version AS INTEGER),id,title_id); \
+         CREATE INDEX IF NOT EXISTS app_files_file_app ON app_files(file_id,app_id);",
+    )?;
     Ok(())
 }
 
@@ -940,7 +962,7 @@ fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS media_assets(kind TEXT NOT NULL,filename TEXT NOT NULL,width INTEGER NOT NULL,height INTEGER NOT NULL,PRIMARY KEY(kind,filename));
         CREATE TABLE IF NOT EXISTS media_slots(title_id TEXT NOT NULL,kind TEXT NOT NULL,position INTEGER NOT NULL,source TEXT NOT NULL,filename TEXT NOT NULL,width INTEGER NOT NULL,height INTEGER NOT NULL,PRIMARY KEY(title_id,kind,position));
         CREATE TABLE IF NOT EXISTS graph_app_dates(app_id TEXT NOT NULL,app_version TEXT NOT NULL,release_date TEXT,PRIMARY KEY(app_id,app_version));
-        CREATE TABLE IF NOT EXISTS graph_provider_metadata(title_id TEXT PRIMARY KEY,record TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS graph_provider_metadata(title_id TEXT PRIMARY KEY,record TEXT NOT NULL,name_lower TEXT);
         CREATE TABLE IF NOT EXISTS graph_provider_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),generation TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS libraries (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1040,6 +1062,9 @@ fn ensure_schema_columns(conn: &Connection) -> rusqlite::Result<()> {
     if !table_has_column(conn, "libraries", "unavailable_since")? {
         conn.execute("ALTER TABLE libraries ADD COLUMN unavailable_since TEXT", [])?;
     }
+    if !table_has_column(conn, "graph_provider_metadata", "name_lower")? {
+        conn.execute("ALTER TABLE graph_provider_metadata ADD COLUMN name_lower TEXT", [])?;
+    }
     conn.execute_batch(
         "CREATE VIEW IF NOT EXISTS available_app_files AS
         SELECT af.* FROM app_files af JOIN files f ON f.id=af.file_id
@@ -1047,7 +1072,8 @@ fn ensure_schema_columns(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS tasks_status_created ON tasks(status,created_at);
         CREATE INDEX IF NOT EXISTS tasks_parent_id ON tasks(parent_id);
         CREATE INDEX IF NOT EXISTS files_title_id ON files(title_id);
-        CREATE INDEX IF NOT EXISTS files_library_inode ON files(library_id,inode);",
+        CREATE INDEX IF NOT EXISTS files_library_inode ON files(library_id,inode);
+        CREATE INDEX IF NOT EXISTS graph_provider_metadata_tid_name_lower ON graph_provider_metadata(title_id,name_lower);",
     )?;
     if !table_has_column(conn, "apps", "display_version")? {
         conn.execute("ALTER TABLE apps ADD COLUMN display_version TEXT", [])?;

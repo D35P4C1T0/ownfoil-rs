@@ -17,7 +17,7 @@ async fn sync_provider(state: &AppState) -> anyhow::Result<()> {
     if generations.get(storage.path()) == Some(&cache_key) {
         return Ok(());
     }
-    let fingerprint = state.titledb.provider_fingerprint().await;
+    let fingerprint = format!("v2:{}", state.titledb.provider_fingerprint().await);
     let persisted = storage
         .with_connection(|conn| {
             use rusqlite::OptionalExtension;
@@ -43,11 +43,16 @@ async fn sync_provider(state: &AppState) -> anyhow::Result<()> {
             tx.execute("DELETE FROM graph_app_dates", [])?;
             {
                 let mut stmt = tx.prepare(
-                    "INSERT INTO graph_provider_metadata(title_id,record) VALUES (?1,?2)",
+                    "INSERT INTO graph_provider_metadata(title_id,record,name_lower) VALUES (?1,?2,?3)",
                 )?;
                 for (id, name) in names {
+                    let name_lower = if name.is_ascii() {
+                        name.to_ascii_lowercase()
+                    } else {
+                        name.to_lowercase()
+                    };
                     let record = serde_json::json!({ "name": name }).to_string();
-                    stmt.execute(rusqlite::params![id, record])?;
+                    stmt.execute(rusqlite::params![id, record, name_lower])?;
                 }
                 let mut stmt = tx.prepare(
                     "INSERT OR REPLACE INTO graph_app_dates(app_id,app_version,release_date) VALUES (?1,?2,?3)",
@@ -91,7 +96,9 @@ fn predicate(column: &str, wanted: &Value, values: &mut Vec<SqlValue>) -> Vec<St
             "gte" => format!("{column}>={}", bind(values, value)),
             "lte" => format!("{column}<={}", bind(values, value)),
             "contains" => {
-                format!("instr(unicode_lower({column}),unicode_lower({}))>0", bind(values, value))
+                let lowered = value.as_str().unwrap_or_default().to_lowercase();
+                values.push(SqlValue::Text(lowered));
+                format!("instr(unicode_lower({column}),?{})>0", values.len())
             }
             "in" | "notIn" => {
                 let items = value.as_array().cloned().unwrap_or_default();
@@ -105,6 +112,31 @@ fn predicate(column: &str, wanted: &Value, values: &mut Vec<SqlValue>) -> Vec<St
         })
         .collect()
 }
+fn build_lower_name_expr(
+    p: &str,
+    c: &str,
+    e: &str,
+    has_custom: bool,
+    has_extracted: bool,
+) -> String {
+    if !has_custom && !has_extracted {
+        return format!("{p}.name_lower");
+    }
+    let mut parts = Vec::with_capacity(3);
+    if has_custom {
+        parts.push(format!("unicode_lower(json_extract({c}.record,'$.name'))"));
+    }
+    parts.push(format!("{p}.name_lower"));
+    if has_extracted {
+        parts.push(format!("unicode_lower(json_extract({e}.record,'$.name'))"));
+    }
+    format!("coalesce({})", parts.join(","))
+}
+
+fn table_has_rows(conn: &rusqlite::Connection, sql: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached(sql)?.query_row([], |r| r.get::<_, bool>(0))
+}
+
 impl GraphData {
     #[allow(clippy::too_many_lines)] // Keep SQL selection and its page projection together.
     pub async fn app_page(
@@ -117,160 +149,292 @@ impl GraphData {
             state.storage.as_ref().ok_or_else(|| anyhow::anyhow!("Storage unavailable"))?;
         let grouped = args["groupByAppId"] == true;
         let mut conditions = Vec::new();
-        let mut after = Vec::new();
         let mut values = Vec::new();
+        let mut owned_forced_true = false;
+        let mut owned_forced_false = false;
+        let mut require_group_unowned = false;
         for wanted in
             [args["owned"].as_bool(), args["filter"]["owned"].as_bool()].into_iter().flatten()
         {
-            let p = format!("owned={}", bind(&mut values, &json!(wanted)));
             if grouped && !wanted {
-                after.push(p);
+                require_group_unowned = true;
             } else {
-                conditions.push(p);
+                conditions.push(format!("a.owned={}", bind(&mut values, &json!(wanted))));
+                if wanted {
+                    owned_forced_true = true;
+                } else {
+                    owned_forced_false = true;
+                }
             }
         }
-        for (key, column) in [
-            ("titleId", "title_id"),
-            ("appId", "app_id"),
-            ("appVersion", "version"),
-            ("appType", "app_type"),
+        let mut need_titles_for_where = false;
+        for (key, column, uses_title) in [
+            ("titleId", "t.title_id", true),
+            ("appId", "a.app_id", false),
+            ("appVersion", "CAST(a.app_version AS INTEGER)", false),
+            ("appType", "upper(a.app_type)", false),
         ] {
-            conditions.extend(predicate(column, &args["filter"][key], &mut values));
+            let preds = predicate(column, &args["filter"][key], &mut values);
+            if !preds.is_empty() {
+                if uses_title {
+                    need_titles_for_where = true;
+                }
+                conditions.extend(preds);
+            }
         }
         if args["appType"].as_array().is_some_and(|v| !v.is_empty()) {
-            conditions.extend(predicate("app_type", &json!({"in":args["appType"]}), &mut values));
+            conditions.extend(predicate(
+                "upper(a.app_type)",
+                &json!({"in":args["appType"]}),
+                &mut values,
+            ));
         }
         if let Some(wanted) = args["complete"].as_bool() {
+            need_titles_for_where = true;
             conditions.push(format!(
-                "app_type='BASE' AND complete={}",
+                "upper(a.app_type)='BASE' AND t.complete={}",
                 bind(&mut values, &json!(wanted))
             ));
         }
         if let Some(wanted) = args["upToDate"].as_bool() {
-            conditions.push(format!("up_to_date={}", bind(&mut values, &json!(wanted))));
+            need_titles_for_where = true;
+            conditions.push(format!(
+                "(CASE WHEN upper(a.app_type)='BASE' THEN t.up_to_date ELSE EXISTS(SELECT 1 FROM apps v WHERE v.app_id=a.app_id AND v.owned=1 AND CAST(v.app_version AS INTEGER)=(SELECT MAX(CAST(w.app_version AS INTEGER)) FROM apps w WHERE w.app_id=a.app_id)) END)={}",
+                bind(&mut values, &json!(wanted))
+            ));
         }
-        if let Some(search) = args["search"].as_str() {
-            let param = bind(&mut values, &json!(search));
-            conditions.push(format!("(instr(unicode_lower(coalesce(name,'')),unicode_lower({param}))>0 OR instr(unicode_lower(coalesce(app_name,'')),unicode_lower({param}))>0 OR instr(unicode_lower(title_id),unicode_lower({param}))>0 OR instr(unicode_lower(app_id),unicode_lower({param}))>0)"));
-        }
+        let search_param = args["search"].as_str().map(|search| {
+            need_titles_for_where = true;
+            values.push(SqlValue::Text(search.to_lowercase()));
+            format!("?{}", values.len())
+        });
         if let Some(id) = args["_id"].as_str() {
-            conditions.push(format!("id={}", bind(&mut values, &json!(id))));
+            conditions.push(format!("a.id={}", bind(&mut values, &json!(id))));
         }
-        let where_sql = if conditions.is_empty() { "1".into() } else { conditions.join(" AND ") };
-        if grouped {
-            after.push("rank=1".to_string());
-        }
-        let after_sql = if after.is_empty() { "1".into() } else { after.join(" AND ") };
-        let default = if grouped { "app_id" } else { "id" };
-        let order = match args["orderBy"]["field"].as_str().unwrap_or("ID") {
-            "NAME" => "unicode_lower(name)",
-            "VERSION" => "version",
-            "RELEASE_DATE" => "release_date",
-            "ADDED_AT" => "added_at",
-            _ => default,
-        };
+        let order_field = args["orderBy"]["field"].as_str().unwrap_or("ID").to_owned();
         let direction = if args["orderBy"]["direction"] == "DESC" { "DESC" } else { "ASC" };
-        let has_search = args["search"].is_string();
-        let need_up_to_date = args["upToDate"].is_boolean();
-        let need_title_name = order == "unicode_lower(name)" || has_search;
-        let need_release_date = order == "release_date";
-        let need_added_at = order == "added_at";
-
-        let up_to_date_expr = if need_up_to_date {
-            "CASE WHEN upper(a.app_type)='BASE' THEN t.up_to_date ELSE EXISTS(SELECT 1 FROM apps v WHERE v.app_id=a.app_id AND v.owned=1 AND CAST(v.app_version AS INTEGER)=(SELECT MAX(CAST(w.app_version AS INTEGER)) FROM apps w WHERE w.app_id=a.app_id)) END"
-        } else {
-            "0"
-        };
-        let name_expr = if need_title_name {
-            "coalesce(json_extract(c.record,'$.name'),json_extract(p.record,'$.name'),json_extract(e.record,'$.name'))"
-        } else {
-            "NULL"
-        };
-        let app_name_expr = if has_search {
-            "coalesce(json_extract(ac.record,'$.name'),json_extract(ap.record,'$.name'),json_extract(ae.record,'$.name'))"
-        } else {
-            "NULL"
-        };
-        let release_date_expr = if need_release_date { "d.release_date" } else { "NULL" };
-        let added_at_expr = if need_added_at {
-            "(SELECT MAX(f.added_at) FROM app_files af JOIN files f ON af.file_id=f.id WHERE af.app_id=a.id)"
-        } else {
-            "NULL"
-        };
-        let mut joins = String::new();
-        if need_title_name {
-            joins.push_str(
-                " LEFT JOIN graph_provider_metadata p ON p.title_id=t.title_id \
-                 LEFT JOIN title_overrides c ON c.title_id=t.title_id \
-                 LEFT JOIN extracted_title_overrides e ON e.title_id=t.title_id",
-            );
-        }
-        if has_search {
-            joins.push_str(
-                " LEFT JOIN graph_provider_metadata ap ON ap.title_id=a.app_id \
-                 LEFT JOIN title_overrides ac ON ac.title_id=a.app_id \
-                 LEFT JOIN extracted_title_overrides ae ON ae.title_id=a.app_id",
-            );
-        }
-        if need_release_date {
-            joins.push_str(
-                " LEFT JOIN graph_app_dates d ON d.app_id=a.app_id AND d.app_version=a.app_version",
-            );
-        }
-        // Missing metadata fields fall through individually, matching provider precedence.
-        let cte = format!(
-            "WITH projected AS (\
-            SELECT a.id,t.title_id,a.app_id,CAST(a.app_version AS INTEGER) AS version,upper(a.app_type) AS app_type,a.owned,t.complete,\
-            {up_to_date_expr} AS up_to_date,\
-            {name_expr} AS name,\
-            {app_name_expr} AS app_name,\
-            {release_date_expr} AS release_date,\
-            {added_at_expr} AS added_at \
-            FROM apps a JOIN titles t ON a.title_id=t.id{joins}\
-            ), filtered AS (SELECT * FROM projected WHERE {where_sql}), ranked AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY app_id ORDER BY version DESC,id ASC) AS rank,MAX(owned) OVER(PARTITION BY app_id) AS group_owned FROM filtered), selected AS (SELECT * FROM {} WHERE {after_sql})",
-            if grouped {
-                "(SELECT id,title_id,app_id,version,app_type,group_owned AS owned,complete,up_to_date,name,app_name,release_date,added_at,rank FROM ranked)"
-            } else {
-                "filtered"
-            }
-        );
+        let has_search = search_param.is_some();
+        let need_title_name = order_field == "NAME" || has_search;
+        let need_release_date = order_field == "RELEASE_DATE";
+        let need_added_at = order_field == "ADDED_AT";
+        let want_items = args["_wantItems"] != false;
         let size = args["pageSize"].as_i64().unwrap_or(100).clamp(1, 1000);
         let page = args["page"].as_i64().unwrap_or(1).max(1);
         let offset = page.saturating_sub(1).saturating_mul(size);
+
         let rows = storage
             .with_connection(move |conn| {
-                let sql = format!(
-                    "{cte} SELECT COUNT(*) OVER() AS total, id, title_id, owned FROM selected \
-                     ORDER BY ({order} IS NULL),{order} {direction},{default} ASC \
-                     LIMIT {size} OFFSET {offset}"
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let page_rows = stmt
-                    .query_map(rusqlite::params_from_iter(&values), |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, i64>(1)?.to_string(),
-                            r.get::<_, String>(2)?,
-                            r.get::<_, bool>(3)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                let total = if let Some((total, _, _, _)) = page_rows.first() {
-                    *total
-                } else if offset > 0 {
-                    conn.query_row(
-                        &format!("{cte} SELECT COUNT(*) FROM selected"),
-                        rusqlite::params_from_iter(&values),
-                        |r| r.get(0),
-                    )?
+                let has_custom = (need_title_name || has_search)
+                    && table_has_rows(conn, "SELECT EXISTS(SELECT 1 FROM title_overrides)")?;
+                let has_extracted = (need_title_name || has_search)
+                    && table_has_rows(
+                        conn,
+                        "SELECT EXISTS(SELECT 1 FROM extracted_title_overrides)",
+                    )?;
+                let has_dates = need_release_date
+                    && table_has_rows(conn, "SELECT EXISTS(SELECT 1 FROM graph_app_dates)")?;
+
+                let name_lower_expr = if need_title_name {
+                    build_lower_name_expr("p", "c", "e", has_custom, has_extracted)
                 } else {
-                    0
+                    String::new()
                 };
-                let rows = page_rows
-                    .into_iter()
-                    .map(|(_, id, title_id, owned)| (id, title_id, owned))
-                    .collect::<Vec<_>>();
-                Ok((total, rows))
+                if let Some(param) = search_param {
+                    let app_name_lower_expr =
+                        build_lower_name_expr("ap", "ac", "ae", has_custom, has_extracted);
+                    conditions.push(format!(
+                        "(instr(coalesce({name_lower_expr},''),{param})>0 OR instr(coalesce({app_name_lower_expr},''),{param})>0 OR instr(unicode_lower(t.title_id),{param})>0 OR instr(unicode_lower(a.app_id),{param})>0)"
+                    ));
+                }
+                let where_sql =
+                    if conditions.is_empty() { "1".to_owned() } else { conditions.join(" AND ") };
+
+                let mut where_joins = String::new();
+                if need_titles_for_where {
+                    where_joins.push_str(" JOIN titles t ON a.title_id=t.id");
+                }
+                if has_search {
+                    where_joins.push_str(
+                        " LEFT JOIN graph_provider_metadata p ON p.title_id=t.title_id",
+                    );
+                    if has_custom {
+                        where_joins.push_str(" LEFT JOIN title_overrides c ON c.title_id=t.title_id");
+                    }
+                    if has_extracted {
+                        where_joins.push_str(
+                            " LEFT JOIN extracted_title_overrides e ON e.title_id=t.title_id",
+                        );
+                    }
+                    where_joins.push_str(
+                        " LEFT JOIN graph_provider_metadata ap ON ap.title_id=a.app_id",
+                    );
+                    if has_custom {
+                        where_joins
+                            .push_str(" LEFT JOIN title_overrides ac ON ac.title_id=a.app_id");
+                    }
+                    if has_extracted {
+                        where_joins.push_str(
+                            " LEFT JOIN extracted_title_overrides ae ON ae.title_id=a.app_id",
+                        );
+                    }
+                }
+
+                let page_rows = if want_items {
+                    let mut page_joins = where_joins.clone();
+                    let has_titles_in_page = need_titles_for_where || need_title_name;
+                    if need_title_name && !need_titles_for_where {
+                        page_joins.push_str(" JOIN titles t ON a.title_id=t.id");
+                    }
+                    if need_title_name && !has_search {
+                        page_joins.push_str(
+                            " LEFT JOIN graph_provider_metadata p ON p.title_id=t.title_id",
+                        );
+                        if has_custom {
+                            page_joins
+                                .push_str(" LEFT JOIN title_overrides c ON c.title_id=t.title_id");
+                        }
+                        if has_extracted {
+                            page_joins.push_str(
+                                " LEFT JOIN extracted_title_overrides e ON e.title_id=t.title_id",
+                            );
+                        }
+                    }
+                    if has_dates {
+                        page_joins.push_str(
+                            " LEFT JOIN graph_app_dates d ON d.app_id=a.app_id AND d.app_version=a.app_version",
+                        );
+                    }
+
+                    let default_col = if grouped { "app_id" } else { "id" };
+                    let (sort_select, sort_pass, order_clause, outer_order_clause) =
+                        match order_field.as_str() {
+                            "NAME" => (
+                                format!(",{name_lower_expr} AS sort_key"),
+                                ",sort_key",
+                                format!("(sort_key IS NULL),sort_key {direction},{default_col} ASC"),
+                                format!(
+                                    "(p.sort_key IS NULL),p.sort_key {direction},p.{default_col} ASC"
+                                ),
+                            ),
+                            "VERSION" => (
+                                String::new(),
+                                "",
+                                format!("(version IS NULL),version {direction},{default_col} ASC"),
+                                format!(
+                                    "(p.version IS NULL),p.version {direction},p.{default_col} ASC"
+                                ),
+                            ),
+                            "RELEASE_DATE" if has_dates => (
+                                ",d.release_date AS sort_key".to_owned(),
+                                ",sort_key",
+                                format!("(sort_key IS NULL),sort_key {direction},{default_col} ASC"),
+                                format!(
+                                    "(p.sort_key IS NULL),p.sort_key {direction},p.{default_col} ASC"
+                                ),
+                            ),
+                            "RELEASE_DATE" => (
+                                String::new(),
+                                "",
+                                format!("{default_col} ASC"),
+                                format!("p.{default_col} ASC"),
+                            ),
+                            "ADDED_AT" if need_added_at => (
+                                ",(SELECT MAX(f.added_at) FROM app_files af JOIN files f ON af.file_id=f.id WHERE af.app_id=a.id) AS sort_key".to_owned(),
+                                ",sort_key",
+                                format!("(sort_key IS NULL),sort_key {direction},{default_col} ASC"),
+                                format!(
+                                    "(p.sort_key IS NULL),p.sort_key {direction},p.{default_col} ASC"
+                                ),
+                            ),
+                            _ => (
+                                String::new(),
+                                "",
+                                format!("{default_col} {direction}"),
+                                format!("p.{default_col} {direction}"),
+                            ),
+                        };
+
+                    let limit_p = values.len() + 1;
+                    let offset_p = values.len() + 2;
+                    let title_col = if has_titles_in_page {
+                        "t.title_id"
+                    } else {
+                        "a.title_id AS title_rowid"
+                    };
+                    let inner = if grouped {
+                        let group_owned =
+                            if owned_forced_true && !owned_forced_false && !require_group_unowned {
+                                "1"
+                            } else {
+                                "(SUM(a.owned)>0)"
+                            };
+                        let having =
+                            if require_group_unowned { " HAVING SUM(a.owned)=0" } else { "" };
+                        format!(
+                            "SELECT a.id,{title_col},a.app_id,{group_owned} AS group_owned,\
+                             MAX(CAST(a.app_version AS INTEGER)) AS version{sort_select} \
+                             FROM apps a{page_joins} WHERE {where_sql} GROUP BY a.app_id{having}"
+                        )
+                    } else {
+                        format!(
+                            "SELECT a.id,{title_col},a.app_id,a.owned AS group_owned,\
+                             CAST(a.app_version AS INTEGER) AS version{sort_select} \
+                             FROM apps a{page_joins} WHERE {where_sql}"
+                        )
+                    };
+
+                    let page_sql = if has_titles_in_page {
+                        format!(
+                            "SELECT id,title_id,group_owned FROM ({inner}) \
+                             ORDER BY {order_clause} LIMIT ?{limit_p} OFFSET ?{offset_p}"
+                        )
+                    } else {
+                        format!(
+                            "SELECT p.id,t.title_id,p.group_owned FROM (\
+                             SELECT id,title_rowid,app_id,group_owned,version{sort_pass} FROM ({inner}) \
+                             ORDER BY {order_clause} LIMIT ?{limit_p} OFFSET ?{offset_p}\
+                             ) p JOIN titles t ON p.title_rowid=t.id ORDER BY {outer_order_clause}"
+                        )
+                    };
+
+                    let mut page_values = values.clone();
+                    page_values.push(SqlValue::Integer(size));
+                    page_values.push(SqlValue::Integer(offset));
+                    let mut stmt = conn.prepare_cached(&page_sql)?;
+                    let mapped = stmt
+                        .query_map(rusqlite::params_from_iter(&page_values), |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?.to_string(),
+                                r.get::<_, String>(1)?,
+                                r.get::<_, bool>(2)?,
+                            ))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    mapped
+                } else {
+                    Vec::new()
+                };
+
+                let total: i64 =
+                    if want_items && offset == 0 && i64::try_from(page_rows.len()).unwrap_or(size) < size {
+                        i64::try_from(page_rows.len()).unwrap_or(0)
+                    } else {
+                        let count_sql = if !grouped {
+                            format!("SELECT COUNT(*) FROM apps a{where_joins} WHERE {where_sql}")
+                        } else if !require_group_unowned {
+                            format!(
+                                "SELECT COUNT(DISTINCT a.app_id) FROM apps a{where_joins} WHERE {where_sql}"
+                            )
+                        } else {
+                            format!(
+                                "SELECT COUNT(*) FROM (SELECT 1 FROM apps a{where_joins} WHERE {where_sql} GROUP BY a.app_id HAVING SUM(a.owned)=0)"
+                            )
+                        };
+                        conn.prepare_cached(&count_sql)?
+                            .query_row(rusqlite::params_from_iter(&values), |r| r.get(0))?
+                    };
+
+                Ok((total, page_rows))
             })
             .await?;
         let ids = rows

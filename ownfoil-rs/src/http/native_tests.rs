@@ -310,4 +310,72 @@ mod native_tests {
         server.get(image_url).await.assert_status_unauthorized();
         Ok(())
     }
+
+    #[tokio::test]
+    async fn non_jpeg_and_legacy_cached_artwork_redirect_to_source() -> Result<()> {
+        let directory = tempdir()?;
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::new_rgba8(64, 64)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
+        let upstream_bytes = png_bytes.clone();
+        let upstream = TestServer::builder().http_transport().build(axum::Router::new().route(
+            "/artwork",
+            axum::routing::get(move || {
+                let bytes = upstream_bytes.clone();
+                async move { bytes }
+            }),
+        ))?;
+        let url = upstream.server_url("/artwork")?.to_string();
+        let mut state = test_app_state(
+            Catalog::from_files(vec![]),
+            directory.path().into(),
+            AuthSettings::from_users(vec![]),
+            SessionStore::new(24),
+        );
+        state.data_dir = directory.path().join("cache");
+        state.settings.write().await.shop.public = true;
+        state.titledb.set_override(BASE, Some(&json!({"name":"Game","bannerUrl":url}))).await?;
+        let storage = crate::storage::Storage::open(directory.path().join("media.db")).await?;
+        let record = state.titledb.lookup(BASE).await.context("Missing media metadata")?.record;
+        storage
+            .with_connection(move |conn| {
+                conn.execute(
+                    "INSERT INTO title_overrides(title_id,record) VALUES(?1,?2)",
+                    rusqlite::params![BASE, serde_json::to_string(&record).unwrap()],
+                )?;
+                Ok(())
+            })
+            .await?;
+        state.storage = Some(storage);
+        let server = TestServer::new(router(state.clone()))?;
+        let response = server
+            .post("/api/graphql")
+            .json(&json!({"query":format!("{{title(titleId:\"{BASE}\"){{banner(size:THUMB){{url local}}}}}}")}))
+            .await
+            .json::<Value>();
+        let image_url =
+            response["data"]["title"]["banner"]["url"].as_str().context("Missing artwork")?;
+
+        // Extensionless upstream PNG redirects to the original URL without caching.
+        let redirected = server.get(image_url).await;
+        redirected.assert_status(StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(redirected.header("location"), url.as_str());
+
+        // Pre-existing legacy cached PNGs also redirect cleanly instead of returning 404.
+        drop(upstream);
+        let filename = format!("{}.jpg", crate::media::source_hash(&url));
+        for dir in [
+            state.data_dir.join("media").join("banner").join("original"),
+            state.data_dir.join("media").join("source"),
+        ] {
+            std::fs::create_dir_all(&dir)?;
+            let cached = dir.join(&filename);
+            std::fs::write(&cached, &png_bytes)?;
+            let response = server.get(image_url).await;
+            response.assert_status(StatusCode::TEMPORARY_REDIRECT);
+            assert_eq!(response.header("location"), url.as_str());
+            std::fs::remove_file(&cached)?;
+        }
+        Ok(())
+    }
 }

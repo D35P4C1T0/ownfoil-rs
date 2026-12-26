@@ -1803,11 +1803,15 @@ fn parse_artifact_buffers(
 
 fn parse_titles_json(buf: &str) -> Result<Vec<(String, TitleInfo)>, TitleDbError> {
     let raw: serde_json::Value = serde_json::from_str(buf)?;
-    let obj = raw.as_object().ok_or(TitleDbError::InvalidFormat)?;
+    let serde_json::Value::Object(obj) = raw else {
+        return Err(TitleDbError::InvalidFormat);
+    };
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(obj.len());
     for (_, v) in obj {
-        let entry = v.as_object().ok_or(TitleDbError::InvalidFormat)?;
+        let serde_json::Value::Object(entry) = v else {
+            return Err(TitleDbError::InvalidFormat);
+        };
         let id = entry.get("id").and_then(|v| v.as_str()).map(str::to_uppercase);
         let Some(id) = id else { continue };
         if id.len() != 16 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -1831,7 +1835,7 @@ fn parse_titles_json(buf: &str) -> Result<Vec<(String, TitleInfo)>, TitleDbError
             .map(ToString::to_string);
         let name = entry.get("name").and_then(|v| v.as_str()).map(ToString::to_string);
 
-        out.push((id, TitleInfo { icon_url, banner_url, name, record: entry.clone() }));
+        out.push((id, TitleInfo { icon_url, banner_url, name, record: entry }));
     }
 
     Ok(out)

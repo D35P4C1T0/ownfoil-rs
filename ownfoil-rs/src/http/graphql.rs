@@ -602,10 +602,10 @@ async fn dispatch(
     is_get: bool,
 ) -> Result<Response, ApiError> {
     let (can_admin, can_shop) = graph_access(&state, &headers, &jar).await?;
-    let mutation = async_graphql_parser::parse_query(&request.query).is_ok_and(|doc| {
+    let selected_op = request.operation_name.clone();
+    let mutation = request.parsed_query().is_ok_and(|doc| {
         doc.operations.iter().any(|(name, op)| {
-            request
-                .operation_name
+            selected_op
                 .as_deref()
                 .is_none_or(|selected| name.is_some_and(|name| name.as_str() == selected))
                 && op.node.ty == async_graphql_parser::types::OperationType::Mutation
@@ -675,28 +675,34 @@ async fn dispatch(
     request = request.data(Context { state, data, can_shop, sql_apps });
     let result = SCHEMA.execute(request).await;
     let encoded = serde_json::to_vec(&result).map_err(|_| ApiError::Internal)?;
-    let etag = format!("\"{}\"", hex::encode(Sha256::digest(&encoded)));
-    let unchanged = !mutation
-        && headers
+    let etag = (!mutation).then(|| format!("\"{}\"", hex::encode(Sha256::digest(&encoded))));
+    let unchanged = etag.as_deref().is_some_and(|tag| {
+        headers
             .get("if-none-match")
             .and_then(|s| s.to_str().ok())
-            .is_some_and(|s| s.split(',').any(|v| v.trim() == etag));
+            .is_some_and(|s| s.split(',').any(|v| v.trim() == tag))
+    });
     let mut response = if unchanged {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
         ([(axum::http::header::CONTENT_TYPE, "application/json")], encoded).into_response()
     };
     response.headers_mut().insert(
-        "cache-control",
-        if mutation { "no-store" } else { "private, must-revalidate" }
-            .parse()
-            .map_err(|_| ApiError::Internal)?,
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static(if mutation {
+            "no-store"
+        } else {
+            "private, must-revalidate"
+        }),
     );
-    response
-        .headers_mut()
-        .insert("vary", "Authorization, Cookie".parse().map_err(|_| ApiError::Internal)?);
-    if !mutation {
-        response.headers_mut().insert("etag", etag.parse().map_err(|_| ApiError::Internal)?);
+    response.headers_mut().insert(
+        axum::http::header::VARY,
+        axum::http::HeaderValue::from_static("Authorization, Cookie"),
+    );
+    if let Some(tag) = etag {
+        response
+            .headers_mut()
+            .insert(axum::http::header::ETAG, tag.parse().map_err(|_| ApiError::Internal)?);
     }
     Ok(response)
 }
