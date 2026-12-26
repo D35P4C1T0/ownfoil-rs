@@ -41,21 +41,23 @@ impl Heartbeat {
 async fn access(state: &AppState, headers: &HeaderMap, jar: &CookieJar) -> Result<(), ApiError> {
     ensure_access(state, headers, super::handlers::session_token(jar), Access::Admin).await
 }
-pub async fn tasks_page(
+pub async fn activity_page(
     State(state): State<AppState>,
     jar: CookieJar,
     headers: HeaderMap,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
 ) -> Result<Response, ApiError> {
-    access(&state, &headers, &jar).await?;
-    Ok(super::handlers::html_page(include_str!("tasks.html")))
-}
-pub async fn stats_page(
-    State(state): State<AppState>,
-    jar: CookieJar,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    access(&state, &headers, &jar).await?;
-    Ok(super::handlers::html_page(include_str!("stats.html")))
+    if let Err(error) = access(&state, &headers, &jar).await {
+        if crate::shop::request_prefers_html(&headers) {
+            return Ok(super::handlers::login_redirect(&state, &jar, &uri));
+        }
+        return Err(error);
+    }
+    Ok(super::handlers::html_page(if uri.path() == "/admin/tasks" {
+        include_str!("tasks.html")
+    } else {
+        include_str!("stats.html")
+    }))
 }
 pub async fn websocket(
     State(state): State<AppState>,

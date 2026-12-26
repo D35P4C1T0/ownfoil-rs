@@ -80,7 +80,7 @@ fn image(
     let source = crate::media::source(title, kind, position);
     let local_enabled =
         title.get("_localMediaEnabled").and_then(Value::as_bool).unwrap_or(default_local);
-    if !local_enabled {
+    if !local_enabled || source.is_some_and(crate::media::remote_only) {
         if let Some(url) = source.filter(|url| !url.starts_with("/api/media/")) {
             return json!({"url":url,"size":size,"local":false,"width":null,"height":null});
         }
@@ -209,9 +209,14 @@ pub async fn media(
         if hash != format!("{}.jpg", crate::media::source_hash(url)) {
             return Err(ApiError::NotFound);
         }
-        crate::media::download(&state, &title, &kind, position, url)
+        if !crate::media::download(&state, &title, &kind, position, url)
             .await
-            .map_err(|_| ApiError::NotFound)?;
+            .map_err(|_| ApiError::NotFound)?
+        {
+            let location =
+                axum::http::HeaderValue::from_str(url).map_err(|_| ApiError::NotFound)?;
+            return Ok((StatusCode::TEMPORARY_REDIRECT, [("location", location)]).into_response());
+        }
     }
     if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(&etag) {
         return Ok((
@@ -260,6 +265,14 @@ mod tests {
         removed["iconUrl"] = Value::Null;
         assert!(images(&removed, "icon", &json!({})).is_null());
         assert_eq!(images(&title, "screenshots", &json!({})), json!([]));
+    }
+    #[test]
+    fn non_jpeg_artwork_keeps_its_source() {
+        let title =
+            json!({"iconUrl":"https://source/icon.png?version=1","_localMediaEnabled":true});
+        let image = images(&title, "icon", &json!({}));
+        assert_eq!(image["url"], title["iconUrl"]);
+        assert_eq!(image["local"], false);
     }
     #[test]
     fn disabled_local_media_returns_remote_sources() {

@@ -27,19 +27,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: linux/amd64
-            target: x86_64-unknown-linux-musl
-            slug: amd64
-          - platform: linux/arm64
-            target: aarch64-unknown-linux-musl
-            slug: arm64
-          - platform: linux/arm/v7
-            target: armv7-unknown-linux-musleabihf
-            slug: armv7
-          - platform: linux/arm/v6
-            target: arm-unknown-linux-musleabihf
-            slug: armv6
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+            '{"platform":"linux/amd64","target":"x86_64-unknown-linux-musl","slug":"amd64"},{"platform":"linux/arm64","target":"aarch64-unknown-linux-musl","slug":"arm64"}',
+            github.event_name != 'pull_request' && ',{"platform":"linux/arm/v7","target":"armv7-unknown-linux-musleabihf","slug":"armv7"},{"platform":"linux/arm/v6","target":"arm-unknown-linux-musleabihf","slug":"armv6"}' || '')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

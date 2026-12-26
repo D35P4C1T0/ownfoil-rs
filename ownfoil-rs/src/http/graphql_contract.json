@@ -494,6 +494,12 @@
         "args": []
       },
       {
+        "name": "unavailableSince",
+        "type": "String",
+        "args": [],
+        "default": null
+      },
+      {
         "name": "lastScan",
         "type": "String",
         "args": [],

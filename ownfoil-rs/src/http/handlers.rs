@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, LazyLock};
@@ -225,8 +226,8 @@ pub fn router(state: AppState) -> Router {
         .route("/setup", get(setup_page))
         .route("/profile", get(profile_page))
         .route("/admin", get(admin_ui))
-        .route("/admin/tasks", get(super::activity::tasks_page))
-        .route("/admin/stats", get(super::activity::stats_page))
+        .route("/admin/tasks", get(super::activity::activity_page))
+        .route("/admin/stats", get(super::activity::activity_page))
         .route("/ws/realtime", get(super::activity::websocket))
         .route("/api/ws", get(super::activity::websocket))
         .route("/admin/settings", get(settings_ui))
@@ -259,7 +260,7 @@ pub(super) fn html_page(template: &str) -> Response {
     Html(template.replace("<!--theme-->", THEME_HEAD.as_str())).into_response()
 }
 
-async fn admin_page(state: &AppState) -> Response {
+async fn admin_page(state: &AppState, admin: bool) -> Response {
     // Only need the first displayed item's icon URL for LCP preload; avoid building full sections.
     let first_tid = {
         let catalog = state.catalog.read().await;
@@ -292,7 +293,26 @@ async fn admin_page(state: &AppState) -> Response {
     } else {
         String::new()
     };
-    html_page(&include_str!("admin.html").replace("<!--lcp-->", &icon))
+    let mut notices = String::new();
+    if let Some(storage) = state.storage.as_ref().filter(|_| admin) {
+        match storage.list_libraries().await {
+            Ok(libraries) => {
+                for library in libraries.into_iter().filter(|l| l.unavailable_since.is_some()) {
+                    let _ = write!(
+                        notices,
+                        r#"<p role="status">Unavailable — {}. Files and verification results are retained.</p>"#,
+                        html_escape(&library.path)
+                    );
+                }
+            }
+            Err(error) => warn!(%error,"Failed to read library availability"),
+        }
+    }
+    html_page(
+        &include_str!("admin.html")
+            .replace("<!--lcp-->", &icon)
+            .replace("<!--availability-->", &notices),
+    )
 }
 
 async fn favicon() -> axum::http::StatusCode {
@@ -346,7 +366,7 @@ async fn shop_root(
         if !public && !session_has_access(&state, &jar, Access::Shop) {
             return Ok(Redirect::to("/login").into_response());
         }
-        return Ok(admin_page(&state).await);
+        return Ok(admin_page(&state, session_has_access(&state, &jar, Access::Admin)).await);
     }
 
     if shop.tinfoil_only_mode && client != ClientKind::Tinfoil {
@@ -1074,7 +1094,15 @@ async fn login_post(
 ) -> Result<(CookieJar, Redirect), ApiError> {
     ensure_same_origin(&headers)?;
     if !state.auth.is_authorized_async(&form.username, &form.password).await {
-        return Ok((jar, Redirect::to("/admin/login?error=1")));
+        let mut url = "/admin/login?error=1".to_string();
+        if let Some(next) = local_next(form.next.as_deref()) {
+            url.push_str("&next=");
+            url.extend(percent_encoding::utf8_percent_encode(
+                next,
+                percent_encoding::NON_ALPHANUMERIC,
+            ));
+        }
+        return Ok((jar, Redirect::to(&url)));
     }
     let redirect = state.auth.roles(&form.username).map_or("/setup", |roles| {
         if roles.admin_access {
@@ -1109,11 +1137,26 @@ fn session_has_access(state: &AppState, jar: &CookieJar, access: Access) -> bool
     })
 }
 
-async fn admin_ui(State(state): State<AppState>, jar: CookieJar) -> Result<Response, ApiError> {
-    if !session_has_access(&state, &jar, Access::Admin) {
-        return Ok(Redirect::to("/admin/login").into_response());
+pub(super) fn login_redirect(state: &AppState, jar: &CookieJar, uri: &axum::http::Uri) -> Response {
+    if session_token(jar).and_then(|token| state.sessions.get(token)).is_some() {
+        return ApiError::Forbidden.into_response();
     }
-    Ok(admin_page(&state).await)
+    let next = percent_encoding::utf8_percent_encode(
+        uri.path_and_query().map_or("/", |v| v.as_str()),
+        percent_encoding::NON_ALPHANUMERIC,
+    );
+    Redirect::to(&format!("/login?next={next}")).into_response()
+}
+
+async fn admin_ui(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    OriginalUri(uri): OriginalUri,
+) -> Result<Response, ApiError> {
+    if !session_has_access(&state, &jar, Access::Admin) {
+        return Ok(login_redirect(&state, &jar, &uri));
+    }
+    Ok(admin_page(&state, true).await)
 }
 
 async fn logout(
@@ -1126,24 +1169,36 @@ async fn logout(
     Ok((jar.remove(Cookie::from(SESSION_COOKIE)), Redirect::to("/admin/login")))
 }
 
-async fn settings_ui(State(state): State<AppState>, jar: CookieJar) -> Result<Response, ApiError> {
+async fn settings_ui(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    OriginalUri(uri): OriginalUri,
+) -> Result<Response, ApiError> {
     if !session_has_access(&state, &jar, Access::Admin) {
-        return Ok(Redirect::to("/admin/login").into_response());
+        return Ok(login_redirect(&state, &jar, &uri));
     }
     Ok(html_page(include_str!("settings.html")))
 }
 
-async fn setup_page(State(state): State<AppState>, jar: CookieJar) -> Result<Response, ApiError> {
+async fn setup_page(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    OriginalUri(uri): OriginalUri,
+) -> Result<Response, ApiError> {
     let public = state.settings.read().await.shop.public;
     if !public && !session_has_access(&state, &jar, Access::Shop) {
-        return Ok(Redirect::to("/login").into_response());
+        return Ok(login_redirect(&state, &jar, &uri));
     }
     Ok(html_page(include_str!("setup.html")))
 }
 
-async fn profile_page(State(state): State<AppState>, jar: CookieJar) -> Result<Response, ApiError> {
+async fn profile_page(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    OriginalUri(uri): OriginalUri,
+) -> Result<Response, ApiError> {
     if !session_has_access(&state, &jar, Access::Backup) {
-        return Ok(Redirect::to("/login").into_response());
+        return Ok(login_redirect(&state, &jar, &uri));
     }
     Ok(html_page(include_str!("profile.html")))
 }
@@ -1474,6 +1529,20 @@ async fn update_settings_section(
             serde_json::json!({"success": false, "errors": [{"path": section, "error": error.to_string()}]}),
         ));
     }
+    let previous = &settings.library.management.organizer;
+    let next = &candidate.library.management.organizer;
+    if let Some(storage) = state.storage.as_ref().filter(|_| {
+        previous.templates != next.templates
+            || previous.windows_compatible != next.windows_compatible
+    }) {
+        storage
+            .with_connection(|conn| {
+                conn.execute("UPDATE files SET organized=0 WHERE organized=1", [])?;
+                Ok(())
+            })
+            .await
+            .map_err(|_| ApiError::Internal)?;
+    }
     candidate.save(&state.settings_path).map_err(|_| ApiError::Internal)?;
     *settings = candidate;
     drop(settings);
@@ -1600,17 +1669,7 @@ async fn library_scan_post(
         .await
         .map_err(|_| ApiError::Internal)?;
     if let Some(path) = requested_path {
-        let mut merged = state
-            .catalog
-            .read()
-            .await
-            .files()
-            .iter()
-            .filter(|file| file.library_root != path)
-            .cloned()
-            .collect::<Vec<_>>();
-        merged.extend(files);
-        *state.catalog.write().await = crate::catalog::Catalog::from_files(merged);
+        state.replace_library(&path, files).await;
     } else {
         *state.catalog.write().await = crate::catalog::Catalog::from_files(files);
     }
@@ -1890,13 +1949,16 @@ async fn titledb_test_connectivity(
     let region = &config.region;
     let lang = &config.language;
 
-    let blawar_raw_url =
-        format!("https://raw.githubusercontent.com/blawar/titledb/master/{region}.{lang}.json");
-    let blawar_jsdelivr_url =
-        format!("https://cdn.jsdelivr.net/gh/blawar/titledb@master/{region}.{lang}.json");
+    let borntohonk_raw_url = format!(
+        "https://raw.githubusercontent.com/borntohonk/titledb/master/{region}.{lang}.json.zst"
+    );
+    let borntohonk_jsdelivr_url =
+        format!("https://cdn.jsdelivr.net/gh/borntohonk/titledb@master/{region}.{lang}.json.zst");
 
-    let mut urls: Vec<(&str, String)> =
-        vec![("blawar_raw", blawar_raw_url), ("blawar_jsdelivr", blawar_jsdelivr_url)];
+    let mut urls: Vec<(&str, String)> = vec![
+        ("borntohonk_raw", borntohonk_raw_url),
+        ("borntohonk_jsdelivr", borntohonk_jsdelivr_url),
+    ];
     if let Some(u) = &config.url_override {
         if crate::titledb::validate_outbound_url(u).is_ok() {
             urls.push(("url_override", u.clone()));

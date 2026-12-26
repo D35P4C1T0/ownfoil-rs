@@ -68,3 +68,17 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub titledb_progress_tx: broadcast::Sender<String>,
 }
+
+impl AppState {
+    pub async fn replace_library(
+        &self,
+        root: &std::path::Path,
+        files: Vec<crate::catalog::ContentFile>,
+    ) {
+        let mut catalog = self.catalog.write().await;
+        let mut keep =
+            catalog.files().iter().filter(|f| f.library_root != root).cloned().collect::<Vec<_>>();
+        keep.extend(files);
+        *catalog = Catalog::from_files(keep);
+    }
+}

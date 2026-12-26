@@ -33,3 +33,5 @@ dialog{width:min(90vw,600px);max-height:85vh;overflow:auto;padding:1.75rem;borde
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 
 @media(forced-colors:active){select{appearance:auto;-webkit-appearance:auto;background-image:none;padding-right:.75rem}}
+
+.header{position:sticky;top:0;z-index:10;background:var(--bg)}

@@ -4,3 +4,7 @@ services:
   ownfoil:
     network_mode: host
     ports: !reset []
+    environment:
+      - OWNFOIL_PORT=${OWNFOIL_PORT:-8465}
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:${OWNFOIL_PORT:-8465}/health"]

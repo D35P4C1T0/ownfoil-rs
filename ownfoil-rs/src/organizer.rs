@@ -33,7 +33,7 @@ pub fn preview(files: &[ContentFile], settings: &LibraryManagementSettings) -> V
         .iter()
         .filter_map(|file| {
             let destination = destination_for(file, settings)?;
-            (safe_relative(&destination) && destination != file.relative_path)
+            (destination != file.relative_path)
                 .then(|| MovePreview { source: file.relative_path.clone(), destination })
         })
         .collect()
@@ -75,7 +75,7 @@ fn organize_sync(
         let Some(destination_relative) = destination_for(file, settings) else {
             continue;
         };
-        if !safe_relative(&destination_relative) || destination_relative == file.relative_path {
+        if destination_relative == file.relative_path {
             continue;
         }
         let source = root.join(&file.relative_path);
@@ -146,11 +146,46 @@ fn destination_for(file: &ContentFile, settings: &LibraryManagementSettings) -> 
     } else {
         rendered
     };
-    Some(PathBuf::from(rendered))
+    let mut destination = PathBuf::from(rendered);
+    if !safe_relative(&destination) {
+        return None;
+    }
+    // Preserve the spelling of an existing directory on case-insensitive mounts.
+    if let (Some(parent), Some(current)) = (destination.parent(), file.relative_path.parent()) {
+        if parent != current
+            && same_case_alias(&file.library_root.join(current), &file.library_root.join(parent))
+        {
+            destination = current.join(destination.file_name()?);
+        }
+    }
+    Some(destination)
+}
+
+pub fn same_case_alias(source: &Path, destination: &Path) -> bool {
+    if source.to_string_lossy().to_lowercase() != destination.to_string_lossy().to_lowercase() {
+        return false;
+    }
+    let (Ok(a), Ok(b)) = (source.symlink_metadata(), destination.symlink_metadata()) else {
+        return false;
+    };
+    if a.is_symlink() || b.is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino() && (a.is_dir() || a.nlink() == 1)
+    }
+    #[cfg(not(unix))]
+    {
+        source
+            .canonicalize()
+            .is_ok_and(|path| destination.canonicalize().is_ok_and(|other| other == path))
+    }
 }
 
 fn collision_destination(source: &Path, destination: PathBuf) -> PathBuf {
-    if !destination.exists() || destination == source {
+    if !destination.exists() || destination == source || same_case_alias(source, &destination) {
         return destination;
     }
     let parent = destination.parent().unwrap_or_else(|| Path::new(""));
@@ -365,6 +400,25 @@ mod tests {
                 "Super Mario Bros. Wonder/Super Mario Bros. Wonder [010015100B514000][v0].nsp"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn case_only_organization_settles_without_suffixes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        std::fs::create_dir(root.join("games"))?;
+        std::fs::write(root.join("games/game [0100000000000000].nsp"), b"game")?;
+        let insensitive = root.join("Games").is_dir();
+        let mut settings = LibraryManagementSettings::default();
+        settings.organizer.enabled = true;
+        settings.organizer.templates.base = "Games/Game [{titleId}]".into();
+        let files = crate::scanner::scan_library(root).await?;
+        assert!(organize(root, &files, &settings).await?);
+        let files = crate::scanner::scan_library(root).await?;
+        let expected = if insensitive { "games" } else { "Games" };
+        assert_eq!(files[0].relative_path, Path::new(expected).join("Game [0100000000000000].nsp"));
+        assert!(!organize(root, &files, &settings).await?);
+        Ok(())
     }
 
     #[tokio::test]

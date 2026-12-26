@@ -438,6 +438,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn template_changes_while_disabled_reset_organized_files() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        let storage = crate::storage::Storage::open(root.join("test.db")).await?;
+        fs::write(root.join("Game [0100000000000000].nsp"), b"game").await?;
+        let files = storage
+            .reconcile_library_scan(root.to_path_buf(), crate::scanner::scan_library(root).await?)
+            .await?;
+        let mut state = test_app_state(
+            Catalog::from_files(files),
+            root.into(),
+            AuthSettings::from_users(Vec::new()),
+            SessionStore::new(24),
+        );
+        state.storage = Some(storage.clone());
+        let server = admin_server(state)?;
+        for (patch, expected) in [
+            (serde_json::json!({"templates":{"base":"New/{titleId}"}}), false),
+            (serde_json::json!({"windows_compatible":false}), true),
+            (serde_json::json!({"windows_compatible":true}), false),
+        ] {
+            storage
+                .with_connection(|conn| {
+                    conn.execute("UPDATE files SET organized=1", [])?;
+                    Ok(())
+                })
+                .await?;
+            let response = server
+                .post("/api/settings/library/management")
+                .json(&serde_json::json!({"organizer":patch}))
+                .await;
+            assert_eq!(response.json::<Value>()["success"], true);
+            let organized = storage
+                .with_connection(|conn| {
+                    Ok(conn.query_row("SELECT organized FROM files", [], |row| {
+                        row.get::<_, bool>(0)
+                    })?)
+                })
+                .await?;
+            assert_eq!(organized, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn first_admin_setup_does_not_expose_privileged_routes() -> Result<()> {
         let dir = tempdir()?;
         let mut state = test_app_state(
@@ -1713,6 +1758,8 @@ mod tests {
         );
         let existing = state.sessions.create("admin".into());
         let server = TestServer::new(router(state.clone()))?;
+        let protected = server.get("/admin/settings?tab=shop").await;
+        assert_eq!(protected.header("location"), "/login?next=%2Fadmin%2Fsettings%3Ftab%3Dshop");
         for (route, name, remember) in [("/login", "user", "on"), ("/admin/login", "username", "")]
         {
             let response = server

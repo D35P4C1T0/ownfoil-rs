@@ -95,14 +95,20 @@ host networking so broadcast discovery reaches the server:
 docker compose -f compose.yaml -f compose.discovery.yaml up --build -d
 ```
 
-Host networking uses HTTP port 8465 directly; `OWNFOIL_PORT` port mapping does not
-apply. Docker Desktop and routed networks may require entering the HTTP address
+Host networking uses `OWNFOIL_PORT` for HTTP (default 8465). Docker Desktop and routed networks may require entering the HTTP address
 manually. Manual connections work with the standard Compose setup. Discovery can
 be disabled in Settings; the Sphaira client toggle controls the legacy folder
 browser, independently of the native Ownfoil API.
 
-Artwork is fetched by the server on first request and cached in `data/media` in
-sizes suited to the console. The Switch requests artwork from this server.
+JPEG artwork is cached in `data/media` in sizes suited to the console.
+Other image formats keep their remote links.
+
+If a configured library disappears or has no games after previously containing
+some, the Library page marks it **Unavailable** for administrators. Files and
+verification results stay in the database, hidden from clients until a scan
+finds games again. With the watcher enabled, recovery is automatic. Remove a
+path from Settings to discard its records after intentionally emptying it.
+
 See [native client compatibility](docs/SPHAIRA.md) for protocol details and testing.
 
 ## Other ways to run
@@ -116,6 +122,7 @@ See [native client compatibility](docs/SPHAIRA.md) for protocol details and test
   ```
 
   Open the same Web UI on port `8465`. Native data lives in `./data`.
+  Omit `--bind` to set the HTTP port with `OWNFOIL_PORT`. An explicit `--bind` takes precedence.
 - **ARM boards:** [builds, containers, systemd, and small-board settings](docs/ARM.md).
 - **Kubernetes:** [Helm chart](chart/) and [deployment values](chart/values.yaml).
 

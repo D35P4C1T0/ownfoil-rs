@@ -8,7 +8,7 @@
 //! ## Architecture
 //!
 //! - **Catalog**: In-memory index of `.nsp`, `.xci`, `.nsz`, `.xcz` files, refreshed on interval
-//! - **`TitleDB`**: Optional game metadata (icons, banners) from [blawar/titledb](https://github.com/blawar/titledb)
+//! - **`TitleDB`**: Optional game metadata (icons, banners) from [borntohonk/titledb](https://github.com/borntohonk/titledb)
 //! - **Auth**: TOML-based credentials with constant-time password comparison
 //! - **HTTP**: Axum router with rate limiting, request IDs, and graceful shutdown
 
@@ -87,8 +87,6 @@ async fn main() -> anyhow::Result<()> {
     let settings = Arc::new(RwLock::new(config.settings));
     let scan_lock = Arc::new(tokio::sync::Mutex::new(()));
 
-    spawn_file_watcher(Arc::clone(&settings), storage.clone());
-
     let (titledb_progress_tx, _) = tokio::sync::broadcast::channel::<String>(16);
     let titledb = TitleDb::with_progress(
         config.titledb.clone(),
@@ -141,6 +139,10 @@ async fn main() -> anyhow::Result<()> {
     info!(files = files.len(), "library scan complete");
     *state.catalog.write().await = Catalog::from_files(files);
     crate::tasks::start(state.clone()).await?;
+    spawn_file_watcher(
+        state.settings.clone(),
+        state.storage.clone().context("storage unavailable")?,
+    );
     crate::tasks::queue_pipeline(&state).await?;
     let app = router(state.clone());
     let listener = TcpListener::bind(config.bind)
@@ -311,9 +313,15 @@ async fn scan_all_libraries(
 ) -> anyhow::Result<Vec<crate::catalog::ContentFile>> {
     let mut all_files = Vec::new();
     for root in roots {
-        let mut files = scan_library(root)
-            .await
-            .with_context(|| format!("failed to scan library root {}", root.display()))?;
+        let mut files = match scan_library(root).await {
+            Ok(files) => files,
+            Err(crate::scanner::ScanError::MissingRoot(_)) => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
+        if files.is_empty() {
+            storage.reconcile_library_scan(root.clone(), files).await?;
+            continue;
+        }
         files = crate::identifier::identify_files(root, files, keys_path).await;
         if crate::organizer::organize(root, &files, management)
             .await
@@ -360,40 +368,59 @@ fn spawn_file_watcher(settings: Arc<RwLock<crate::settings::Settings>>, storage:
                 },
                 notify::Config::default().with_poll_interval(Duration::from_secs(2)),
             );
-            let Ok(mut watcher) = watcher else {
-                error!("failed to initialize library watcher; retrying");
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                continue;
-            };
-            for root in &roots {
-                if let Err(error) =
-                    notify::Watcher::watch(&mut watcher, root, notify::RecursiveMode::Recursive)
-                {
-                    error!(root = %root.display(), error = %error, "failed to watch library");
+            let mut watcher = watcher
+                .map_err(|error| {
+                    tracing::warn!(%error, "Cannot start native watcher, using polling");
+                })
+                .ok();
+            if let Some(watcher) = &mut watcher {
+                for root in &roots {
+                    if let Err(error) =
+                        notify::Watcher::watch(watcher, root, notify::RecursiveMode::Recursive)
+                    {
+                        tracing::warn!(root=%root.display(), %error, "Using polling. On Linux check fs.inotify.max_user_watches");
+                    }
                 }
             }
-
+            // Cover changes between the initial scan and watch registration.
+            if let Err(error) =
+                crate::tasks::enqueue(&storage, "scan_libraries", serde_json::json!({})).await
+            {
+                error!(%error,"failed to queue initial watcher reconciliation");
+            }
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tokio::select! {
-                    event = event_rx.recv() => {
-                        let Some(Ok(event)) = event else { break };
-                        if matches!(event.kind, notify::EventKind::Access(_)) { continue; }
-                        if !matches!(event.kind, notify::EventKind::Remove(_)) && !wait_for_stable_files(&event.paths).await { continue; }
+                    event = event_rx.recv(), if watcher.is_some() => {
+                        match event {
+                            None => { watcher = None; continue; }
+                            Some(Err(error)) => tracing::warn!(%error,"Watcher lost events, rescanning libraries"),
+                            Some(Ok(event)) if !event.need_rescan() => {
+                                if matches!(event.kind, notify::EventKind::Access(_)) { continue; }
+                                if !matches!(event.kind, notify::EventKind::Remove(_)) && !wait_for_stable_files(&event.paths).await { continue; }
+                            }
+                            Some(Ok(_)) => tracing::warn!("Watcher overflow, rescanning libraries"),
+                        }
                         while event_rx.try_recv().is_ok() {}
                         if let Err(error)=crate::tasks::enqueue(&storage,"scan_libraries",serde_json::json!({})).await {error!(%error,"failed to queue watcher reconciliation");}
 
                     }
-                    () = tokio::time::sleep(Duration::from_secs(1)) => {
+                    _ = tick.tick() => {
                         let current = settings.read().await.library.clone();
                         if current.paths != roots || current.watcher != library.watcher { break; }
                         if tokio::time::Instant::now() >= poll_at {
                             poll_at = tokio::time::Instant::now() + Duration::from_secs(current.watcher.polling_interval);
                             let observed = library_fingerprint(&roots);
-                            if observed != fingerprint {
-                                let paths = roots.clone();
-                                if !wait_for_stable_files(&paths).await { continue; }
-                                if let Err(error)=crate::tasks::enqueue(&storage,"scan_libraries",serde_json::json!({})).await {error!(%error,"failed to queue polling reconciliation");}
-                                fingerprint=observed;
+                            let retry = storage.list_libraries().await.is_ok_and(|libraries| {
+                                libraries.iter().any(|lib| lib.unavailable_since.is_some()
+                                    && roots.iter().any(|root| root == std::path::Path::new(&lib.path) && root.is_dir()))
+                            });
+                            if observed != fingerprint || retry {
+                                if !wait_for_stable_files(&roots).await { continue; }
+                                match crate::tasks::enqueue(&storage,"scan_libraries",serde_json::json!({})).await {
+                                    Ok(_) => fingerprint=observed,
+                                    Err(error) => error!(%error,"failed to queue polling reconciliation"),
+                                }
                             }
                         }
                     }
@@ -422,7 +449,9 @@ async fn wait_for_stable_files(paths: &[std::path::PathBuf]) -> bool {
 fn library_fingerprint(roots: &[std::path::PathBuf]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut entries = Vec::new();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for root in roots {
+        root.is_dir().hash(&mut hasher);
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
             if crate::scanner::is_supported_content(entry.path()) {
                 if let Ok(metadata) = entry.metadata() {
@@ -430,13 +459,13 @@ fn library_fingerprint(roots: &[std::path::PathBuf]) -> u64 {
                         entry.path().to_path_buf(),
                         metadata.len(),
                         metadata.modified().ok(),
+                        crate::scanner::file_identity(&metadata),
                     ));
                 }
             }
         }
     }
     entries.sort();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for entry in &entries {
         entry.hash(&mut hasher);
     }

@@ -105,6 +105,20 @@ fn scan_library_sync(root: &Path) -> Result<Vec<ContentFile>, ScanError> {
     Ok(out)
 }
 
+pub fn file_identity(metadata: &std::fs::Metadata) -> Option<i64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::num::NonZeroU64::new(metadata.ino())
+            .map(|inode| i64::from_ne_bytes(inode.get().to_ne_bytes()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 pub fn is_supported_content(path: &Path) -> bool {
     path.extension().and_then(OsStr::to_str).is_some_and(|extension| {
         matches!(extension.to_ascii_lowercase().as_str(), "nsp" | "xci" | "nsz" | "xcz")

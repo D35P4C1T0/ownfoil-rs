@@ -1269,14 +1269,14 @@ async fn do_refresh_without_lock(
     send_progress(progress_tx.as_ref(), "[titledb] fetching from multiple sources...");
 
     // jsDelivr has a 20 MB limit for GitHub files; TitleDB JSON exceeds that
-    let blawar_raw = Source::BlawarRaw {
+    let borntohonk_raw = Source::Raw {
         url: format!(
-            "https://raw.githubusercontent.com/blawar/titledb/master/{region}.{lang}.json"
+            "https://raw.githubusercontent.com/borntohonk/titledb/master/{region}.{lang}.json.zst"
         ),
     };
 
     let sources: Vec<Source> = url_override.map_or_else(
-        || vec![blawar_raw],
+        || vec![borntohonk_raw],
         |url| {
             if url.trim_end_matches('/').ends_with("/releases/download/titledb") {
                 vec![Source::OwnfoilRelease { url: url.trim_end_matches('/').into() }]
@@ -1395,11 +1395,11 @@ async fn fetch_and_merge(
         .map(|s| match s {
             Source::OwnfoilZip { .. } => "ownfoil_zip",
             Source::OwnfoilRelease { .. } => "ownfoil_release",
-            Source::BlawarRaw { url } => {
+            Source::Raw { url } => {
                 if url.contains("jsdelivr") {
-                    "blawar_jsdelivr"
+                    "borntohonk_jsdelivr"
                 } else {
-                    "blawar_raw"
+                    "borntohonk_raw"
                 }
             }
         })
@@ -1448,7 +1448,7 @@ fn title_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> 
 enum Source {
     OwnfoilZip { url: String },
     OwnfoilRelease { url: String },
-    BlawarRaw { url: String },
+    Raw { url: String },
 }
 
 async fn fetch_source(
@@ -1464,7 +1464,9 @@ async fn fetch_source(
                 .ok_or(TitleDbError::InvalidFormat)?;
             parse_titles_json(&text)
         }
-        Source::BlawarRaw { url } => fetch_blawar_raw(url).await,
+        Source::Raw { url } => {
+            parse_titles_json(&fetch_zstd_text(url).await?.ok_or(TitleDbError::InvalidFormat)?)
+        }
     }
 }
 
@@ -1636,26 +1638,6 @@ fn fetch_ownfoil_zip_blocking(
     parse_titles_json(&buf)
 }
 
-async fn fetch_blawar_raw(url: &str) -> Result<Vec<(String, TitleInfo)>, TitleDbError> {
-    validate_outbound_url(url).map_err(|_| TitleDbError::InvalidFormat)?;
-    let client = http_client();
-    let resp = client.get(url).send().await.map_err(|e| {
-        warn!(url = %url, error = %e, "titledb blawar: connection failed (DNS/network?)");
-        TitleDbError::Http(e)
-    })?;
-    let resp = resp.error_for_status().map_err(|e| {
-        warn!(
-            url = %url,
-            status = e.status().map_or(0, |status| status.as_u16()),
-            "titledb blawar: HTTP error"
-        );
-        TitleDbError::Http(e)
-    })?;
-    let bytes = read_response_bounded(resp, MAX_TITLEDB_BYTES).await?;
-    let buf = String::from_utf8(bytes)?;
-    parse_titles_json(&buf)
-}
-
 async fn refresh_artifacts(
     sources: &[Source],
     cache_dir: &std::path::Path,
@@ -1686,7 +1668,7 @@ async fn refresh_artifacts(
 async fn fetch_artifacts_from_source(source: &Source) -> Result<TitleDbArtifacts, TitleDbError> {
     match source {
         Source::OwnfoilZip { url } => fetch_ownfoil_zip_artifacts(url).await,
-        Source::BlawarRaw { url } => fetch_blawar_raw_artifacts(url).await,
+        Source::Raw { url } => fetch_borntohonk_raw_artifacts(url).await,
         Source::OwnfoilRelease { url } => {
             let versions = fetch_zstd_text(&format!("{url}/versions.json.zst")).await?;
             let cnmts = fetch_zstd_text(&format!("{url}/cnmts.json.zst")).await?;
@@ -1722,7 +1704,7 @@ async fn fetch_zstd_text(url: &str) -> Result<Option<String>, TitleDbError> {
     .map_err(|_| TitleDbError::BackgroundTask)?
 }
 
-async fn fetch_blawar_raw_artifacts(url: &str) -> Result<TitleDbArtifacts, TitleDbError> {
+async fn fetch_borntohonk_raw_artifacts(url: &str) -> Result<TitleDbArtifacts, TitleDbError> {
     let base = url.rsplit_once('/').map_or(url, |(base, _)| base);
     let client = http_client();
 

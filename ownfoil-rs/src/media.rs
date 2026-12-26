@@ -81,7 +81,6 @@ fn render_step(
     image: &image::DynamicImage,
     kind: &str,
     size: &str,
-    format: image::ImageFormat,
 ) -> anyhow::Result<(image::DynamicImage, Vec<u8>)> {
     let (w, h) = fit(image.width(), image.height(), kind, size);
     let resized = if w == image.width() && h == image.height() {
@@ -90,7 +89,7 @@ fn render_step(
         image.resize_exact(w, h, image::imageops::FilterType::Triangle)
     };
     let mut bytes = Vec::new();
-    if format == image::ImageFormat::Jpeg {
+    {
         let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
             &mut bytes,
             if size == "thumb" { 90 } else { 85 },
@@ -100,8 +99,6 @@ fn render_step(
         } else {
             encoder.encode_image(&resized.to_rgb8())?;
         }
-    } else {
-        resized.write_to(&mut Cursor::new(&mut bytes), format)?;
     }
     Ok((resized, bytes))
 }
@@ -133,20 +130,20 @@ pub async fn ingest(
     let render_kind = kind.to_owned();
     let (width, height, original, renditions) =
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            let format = image::guess_format(&bytes)?;
+            anyhow::ensure!(
+                image::guess_format(&bytes)? == image::ImageFormat::Jpeg,
+                "Only JPEG artwork can be stored"
+            );
             let mut current = decode(&bytes)?;
             let (width, height) = current.dimensions();
             // Downscale progressively from largest to smallest rendition.
             let mut renditions = Vec::with_capacity(3);
             for size in ["screen", "client", "thumb"] {
-                if size == "screen"
-                    && format == image::ImageFormat::Jpeg
-                    && fit(width, height, &render_kind, size) == (width, height)
-                {
+                if size == "screen" && fit(width, height, &render_kind, size) == (width, height) {
                     renditions.push((size, bytes.clone()));
                     continue;
                 }
-                let (resized, encoded) = render_step(&current, &render_kind, size, format)?;
+                let (resized, encoded) = render_step(&current, &render_kind, size)?;
                 current = resized;
                 renditions.push((size, encoded));
             }
@@ -293,17 +290,25 @@ pub async fn attach_many(storage: &Storage, titles: &mut [Value]) -> anyhow::Res
     Ok(())
 }
 
+pub fn remote_only(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    matches!(image::ImageFormat::from_path(path), Ok(format) if format != image::ImageFormat::Jpeg)
+}
+
 pub async fn download(
     state: &AppState,
     title: &str,
     kind: &str,
     position: usize,
     url: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     if url.starts_with("/api/media/") {
-        return Ok(());
+        return Ok(true);
     }
     crate::titledb::validate_outbound_url(url)?;
+    if remote_only(url) {
+        return Ok(false);
+    }
     let lock = DOWNLOADS
         .entry(source_hash(url))
         .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
@@ -313,13 +318,13 @@ pub async fn download(
     let original = state.data_dir.join("media").join(kind).join("original").join(&filename);
     if let Ok(bytes) = tokio::fs::read(&original).await {
         ingest(state, title, kind, position, url, &bytes).await?;
-        return Ok(());
+        return Ok(true);
     }
     // Retain the preexisting source cache and native URLs during migration.
     let legacy = state.data_dir.join("media").join("source").join(&filename);
     if let Ok(bytes) = tokio::fs::read(&legacy).await {
         ingest(state, title, kind, position, url, &bytes).await?;
-        return Ok(());
+        return Ok(true);
     }
     let _permit = TRANSFERS.acquire().await?;
     let mut response = CLIENT.get(url).send().await?.error_for_status()?;
@@ -333,8 +338,11 @@ pub async fn download(
         }
         bytes.extend_from_slice(&chunk);
     }
+    if image::guess_format(&bytes)? != image::ImageFormat::Jpeg {
+        return Ok(false);
+    }
     ingest(state, title, kind, position, url, &bytes).await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Grace protects newly written files until their row/override is committed.
@@ -424,7 +432,7 @@ mod tests {
     #[test]
     fn jpeg_renditions_preserve_full_chroma() -> anyhow::Result<()> {
         let image = image::DynamicImage::new_rgb8(512, 512);
-        let (_, bytes) = render_step(&image, "icon", "client", image::ImageFormat::Jpeg)?;
+        let (_, bytes) = render_step(&image, "icon", "client")?;
         let marker = bytes
             .windows(2)
             .position(|pair| pair == [0xff, 0xc0])

@@ -99,7 +99,9 @@ pub enum ConfigError {
     Parse { path: String, source: toml::de::Error },
     #[error("invalid boolean value for env var {key}: {value}")]
     InvalidEnvBool { key: String, value: String },
-    #[error("library root {path} does not exist or is not a directory")]
+    #[error("OWNFOIL_PORT must be between 1 and 65535")]
+    InvalidPort,
+    #[error("library root {path} is not a directory")]
     LibraryRootInvalid { path: String },
     #[error("auth file {path} does not exist")]
     AuthFileNotFound { path: String },
@@ -133,8 +135,19 @@ impl AppConfig {
         let env_public_shop = read_public_shop_env()?;
         let env_insecure_admin_cookie = read_insecure_admin_cookie_env()?;
 
-        let bind =
+        let mut bind =
             cli.bind.or(from_file.bind).unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 8465)));
+        if cli.bind.is_none() {
+            if let Some(port) = std::env::var_os("OWNFOIL_PORT") {
+                bind.set_port(
+                    port.to_string_lossy()
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|p| *p != 0)
+                        .ok_or(ConfigError::InvalidPort)?,
+                );
+            }
+        }
         let explicit_library = cli.library_root.or(from_file.library_root);
         if !settings_exists && explicit_library.is_none() && !Path::new("/games").is_dir() {
             settings.library.paths = vec![PathBuf::from("./library")];
@@ -208,7 +221,7 @@ impl AppConfig {
 
 fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
     for library_root in &config.library_roots {
-        if !library_root.exists() || !library_root.is_dir() {
+        if library_root.exists() && !library_root.is_dir() {
             return Err(ConfigError::LibraryRootInvalid {
                 path: library_root.display().to_string(),
             });

@@ -353,6 +353,7 @@ async fn finalize(state: &AppState, data: &Value) -> anyhow::Result<()> {
     let compressed = matches!(ext.as_str(), "nsz" | "xcz");
     let metadata = std::fs::metadata(&target)?;
     let size = i64::try_from(metadata.len())?;
+    let inode = crate::scanner::file_identity(&metadata);
     let modified = metadata
         .modified()
         .ok()
@@ -362,8 +363,8 @@ async fn finalize(state: &AppState, data: &Value) -> anyhow::Result<()> {
     storage
         .with_connection(move |conn| {
             conn.execute(
-                "UPDATE files SET path=?2,name=?3,ext=?4,compressed=?5,size=?6,mtime=?7 WHERE id=?1",
-                rusqlite::params![id, relative, filename, ext, compressed, size, modified],
+                "UPDATE files SET path=?2,name=?3,ext=?4,compressed=?5,size=?6,mtime=?7,inode=?8 WHERE id=?1",
+                rusqlite::params![id, relative, filename, ext, compressed, size, modified,inode],
             )?;
             Ok(())
         })
@@ -380,17 +381,7 @@ async fn finalize(state: &AppState, data: &Value) -> anyhow::Result<()> {
         &state.keys_path,
     )
     .await?;
-    let mut merged = state
-        .catalog
-        .read()
-        .await
-        .files()
-        .iter()
-        .filter(|f| f.library_root != scan_root)
-        .cloned()
-        .collect::<Vec<_>>();
-    merged.extend(files);
-    *state.catalog.write().await = crate::catalog::Catalog::from_files(merged);
+    state.replace_library(&scan_root, files).await;
     Ok(())
 }
 

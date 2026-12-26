@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Port Ownfoil 2.5.1 library availability tracking, watcher recovery, replacement detection and case-only organizer fixes. Changing templates or Windows filename compatibility schedules existing files for reorganization when enabled.
+- Preserve local login destinations, keep navigation visible while scrolling, and support `OWNFOIL_PORT` for native and host-network deployments.
+- Use borntohonk's compressed regional TitleDB files for direct downloads and cache only JPEG artwork.
+- Limit 32-bit ARM container builds to releases.
+
 ## v0.4.2 - 2026-12-26
 
 - Major runtime CPU and latency optimization pass across GraphQL, SQLite, TitleDB, media ingestion, shop payload caching, and idle task polling (GraphQL title search ~850x faster, GraphQL apps page ~220-380x faster, full-server CPU 15.2x lower).

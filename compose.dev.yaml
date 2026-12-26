@@ -7,6 +7,7 @@ services:
     env_file:
       - .env
     environment:
+      - OWNFOIL_PORT=8465
       - USER_ADMIN_NAME
       - USER_ADMIN_PASSWORD
       - USER_GUEST_NAME

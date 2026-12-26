@@ -37,6 +37,7 @@ pub struct Library {
     pub id: i64,
     pub path: String,
     pub last_scan: Option<i64>,
+    pub unavailable_since: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,7 +189,7 @@ impl Storage {
     pub async fn get_library(&self, id: i64) -> Result<Option<Library>> {
         self.with_connection(move |conn| {
             conn.query_row(
-                "SELECT id, path, last_scan FROM libraries WHERE id = ?1",
+                "SELECT id, path, last_scan, unavailable_since FROM libraries WHERE id = ?1",
                 params![id],
                 read_library,
             )
@@ -202,7 +203,7 @@ impl Storage {
         let path = path.into();
         self.with_connection(move |conn| {
             conn.query_row(
-                "SELECT id, path, last_scan FROM libraries WHERE path = ?1",
+                "SELECT id, path, last_scan, unavailable_since FROM libraries WHERE path = ?1",
                 params![path],
                 read_library,
             )
@@ -321,8 +322,9 @@ impl Storage {
 
     pub async fn list_libraries(&self) -> Result<Vec<Library>> {
         self.with_connection(move |conn| {
-            let mut stmt =
-                conn.prepare("SELECT id, path, last_scan FROM libraries ORDER BY path")?;
+            let mut stmt = conn.prepare(
+                "SELECT id, path, last_scan, unavailable_since FROM libraries ORDER BY path",
+            )?;
             let rows = stmt.query_map([], read_library)?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_err(StorageError::from)
         })
@@ -567,9 +569,22 @@ impl Storage {
                 |row| row.get(0),
             )?;
 
+            // An empty mount point is indistinguishable from an intentionally cleared library.
+            let available = !files.is_empty() || (root.is_dir() && !transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE library_id=?1)",
+                [library_id], |r| r.get::<_,bool>(0),
+            )?);
+            transaction.execute(
+                "UPDATE libraries SET unavailable_since=CASE WHEN ?2 THEN NULL
+                 ELSE COALESCE(unavailable_since,strftime('%Y-%m-%dT%H:%M:%fZ','now')) END WHERE id=?1",
+                params![library_id,available],
+            )?;
             let mut present_paths = HashSet::with_capacity(files.len());
             for file in &mut files {
                 let relative_path = file.relative_path.to_string_lossy().into_owned();
+                let metadata=std::fs::metadata(root.join(&file.relative_path)).ok();
+                let inode=metadata.as_ref().and_then(crate::scanner::file_identity);
+                reconcile_case_rename(&transaction,library_id,&root,&relative_path,inode)?;
                 present_paths.insert(relative_path.clone());
                 let folder = file
                     .relative_path
@@ -621,6 +636,7 @@ impl Storage {
                         folder = excluded.folder,
                         name = excluded.name,
                         ext = excluded.ext,
+                        mtime = CASE WHEN files.size != excluded.size THEN NULL ELSE files.mtime END,
                         size = excluded.size,
                         compressed = excluded.compressed,
                         identification_status = excluded.identification_status,
@@ -659,8 +675,8 @@ impl Storage {
                     params![library_id, relative_path],
                     |row| row.get(0),
                 )?;
-                let modified=std::fs::metadata(root.join(&file.relative_path)).ok().and_then(|m|m.modified().ok()).and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map(|d|d.as_secs_f64());
-                transaction.execute("UPDATE files SET signature_valid=CASE WHEN mtime IS NOT ?2 THEN NULL ELSE signature_valid END,hash_valid=CASE WHEN mtime IS NOT ?2 THEN NULL ELSE hash_valid END,hash_modified=CASE WHEN mtime IS NOT ?2 THEN NULL ELSE hash_modified END,verification_error=CASE WHEN mtime IS NOT ?2 THEN NULL ELSE verification_error END,verified_at=CASE WHEN mtime IS NOT ?2 THEN NULL ELSE verified_at END,mtime=?2,added_at=COALESCE(added_at,strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=?1",params![id,modified])?;
+                let modified=metadata.and_then(|m|m.modified().ok()).and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map(|d|d.as_secs_f64());
+                transaction.execute("UPDATE files SET signature_valid=CASE WHEN mtime IS NOT ?2 OR (inode IS NOT NULL AND inode IS NOT ?3) THEN NULL ELSE signature_valid END,hash_valid=CASE WHEN mtime IS NOT ?2 OR (inode IS NOT NULL AND inode IS NOT ?3) THEN NULL ELSE hash_valid END,hash_modified=CASE WHEN mtime IS NOT ?2 OR (inode IS NOT NULL AND inode IS NOT ?3) THEN NULL ELSE hash_modified END,verification_error=CASE WHEN mtime IS NOT ?2 OR (inode IS NOT NULL AND inode IS NOT ?3) THEN NULL ELSE verification_error END,verified_at=CASE WHEN mtime IS NOT ?2 OR (inode IS NOT NULL AND inode IS NOT ?3) THEN NULL ELSE verified_at END,inode=?3,mtime=?2,added_at=COALESCE(added_at,strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=?1",params![id,modified,inode])?;
                 file.id = usize::try_from(id).unwrap_or(0);
                 file.library_root.clone_from(&root);
                 transaction.execute("DELETE FROM app_files WHERE file_id = ?1", params![id])?;
@@ -719,8 +735,8 @@ impl Storage {
             }
 
             let mut stale =
-                transaction.prepare("SELECT id, path FROM files WHERE library_id = ?1")?;
-            let stale_rows = stale.query_map(params![library_id], |row| {
+                transaction.prepare("SELECT id, path FROM files WHERE library_id = ?1 AND ?2")?;
+            let stale_rows = stale.query_map(params![library_id,available], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })?;
             let stale_ids = stale_rows
@@ -733,7 +749,7 @@ impl Storage {
             }
             reconcile_extracted(&transaction)?;
             transaction.execute(
-                "UPDATE apps SET owned = EXISTS(SELECT 1 FROM app_files WHERE app_id = apps.id)",
+                "UPDATE apps SET owned = EXISTS(SELECT 1 FROM available_app_files WHERE app_id = apps.id)",
                 [],
             )?;
             transaction.execute_batch(
@@ -870,6 +886,29 @@ fn reconcile_extracted(conn: &Connection) -> rusqlite::Result<()> {
         )) WHERE rank=1;")
 }
 
+// A case-only rename can leave both spellings readable on the same mount.
+pub fn reconcile_case_rename(
+    conn: &Connection,
+    library: i64,
+    root: &Path,
+    path: &str,
+    inode: Option<i64>,
+) -> rusqlite::Result<()> {
+    let Some(inode) = inode else { return Ok(()) };
+    let old = conn.prepare_cached("SELECT path FROM files WHERE library_id=?1 AND inode=?2 AND path!=?3 AND unicode_lower(path)=unicode_lower(?3) AND NOT EXISTS(SELECT 1 FROM files WHERE library_id=?1 AND path=?3)")?
+        .query_row(params![library,inode,path], |r|r.get::<_,String>(0)).optional()?;
+    if let Some(old) = old {
+        let previous = root.join(&old);
+        if !previous.exists() || crate::organizer::same_case_alias(&previous, &root.join(path)) {
+            conn.execute(
+                "UPDATE files SET path=?3 WHERE library_id=?1 AND path=?2",
+                params![library, old, path],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn initialize_schema(conn: &mut Connection) -> Result<()> {
     if table_has_column(conn, "files", "filepath")? {
         migrate_upstream_schema(conn)?;
@@ -980,6 +1019,7 @@ fn ensure_schema_columns(conn: &Connection) -> rusqlite::Result<()> {
         ("verification_error", "TEXT"),
         ("verified_at", "TEXT"),
         ("mtime", "REAL"),
+        ("inode", "INTEGER"),
         ("added_at", "TEXT"),
         ("organized", "INTEGER NOT NULL DEFAULT 0"),
         ("nb_content", "INTEGER NOT NULL DEFAULT 0"),
@@ -996,6 +1036,18 @@ fn ensure_schema_columns(conn: &Connection) -> rusqlite::Result<()> {
         WHEN NEW.download_token IS NULL BEGIN
             UPDATE files SET download_token=lower(hex(randomblob(16))) WHERE id=NEW.id;
         END;",
+    )?;
+    if !table_has_column(conn, "libraries", "unavailable_since")? {
+        conn.execute("ALTER TABLE libraries ADD COLUMN unavailable_since TEXT", [])?;
+    }
+    conn.execute_batch(
+        "CREATE VIEW IF NOT EXISTS available_app_files AS
+        SELECT af.* FROM app_files af JOIN files f ON f.id=af.file_id
+        JOIN libraries l ON l.id=f.library_id WHERE l.unavailable_since IS NULL;
+        CREATE INDEX IF NOT EXISTS tasks_status_created ON tasks(status,created_at);
+        CREATE INDEX IF NOT EXISTS tasks_parent_id ON tasks(parent_id);
+        CREATE INDEX IF NOT EXISTS files_title_id ON files(title_id);
+        CREATE INDEX IF NOT EXISTS files_library_inode ON files(library_id,inode);",
     )?;
     if !table_has_column(conn, "apps", "display_version")? {
         conn.execute("ALTER TABLE apps ADD COLUMN display_version TEXT", [])?;
@@ -1256,7 +1308,7 @@ fn migrate_upstream_schema(conn: &mut Connection) -> Result<()> {
 
 fn library_by_path(conn: &Connection, path: &str) -> Result<Library> {
     conn.query_row(
-        "SELECT id, path, last_scan FROM libraries WHERE path = ?1",
+        "SELECT id, path, last_scan, unavailable_since FROM libraries WHERE path = ?1",
         params![path],
         read_library,
     )
@@ -1278,7 +1330,12 @@ fn user_by_username(conn: &Connection, username: &str) -> Result<User> {
 }
 
 fn read_library(row: &rusqlite::Row<'_>) -> rusqlite::Result<Library> {
-    Ok(Library { id: row.get(0)?, path: row.get(1)?, last_scan: row.get(2)? })
+    Ok(Library {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        last_scan: row.get(2)?,
+        unavailable_since: row.get(3)?,
+    })
 }
 
 fn read_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFile> {

@@ -196,6 +196,7 @@ impl GraphData {
                 data.libraries.push(json!({
                     "id": library.id.to_string(),
                     "path": library.path,
+                    "unavailableSince": library.unavailable_since,
                     "lastScan": library.last_scan.map(|n| n.to_string())
                 }));
             }
@@ -214,13 +215,14 @@ impl GraphData {
         let (libs, app_counts, stored_files, title_counts, override_ids) = storage
             .with_connection(move |conn| {
                 let mut stmt =
-                    conn.prepare_cached("SELECT id, path, last_scan FROM libraries ORDER BY id")?;
+                    conn.prepare_cached("SELECT id, path, last_scan, unavailable_since FROM libraries ORDER BY id")?;
                 let libs = stmt
                     .query_map([], |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, Option<i64>>(2)?,
+                            r.get::<_,Option<String>>(3)?,
                         ))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -274,7 +276,7 @@ impl GraphData {
             .await?;
 
         let mut libraries_map = BTreeMap::<String, (u64, u64)>::new();
-        for (id, path, last_scan) in libs {
+        for (id, path, last_scan, unavailable_since) in libs {
             if can_admin {
                 libraries_map.insert(path.clone(), (0, 0));
             }
@@ -282,6 +284,7 @@ impl GraphData {
                 self.libraries.push(json!({
                     "id": id.to_string(),
                     "path": path,
+                    "unavailableSince": unavailable_since,
                     "lastScan": last_scan.map(|n| n.to_string()),
                 }));
             }
@@ -543,7 +546,7 @@ impl GraphData {
                                     "title_id IN (SELECT value FROM json_each(?1) UNION SELECT a.app_id FROM apps a JOIN titles t ON a.title_id=t.id WHERE t.title_id IN (SELECT value FROM json_each(?1)))"
                                 } else if sql.contains("FROM apps a") {
                                     "t.title_id IN (SELECT value FROM json_each(?1))"
-                                } else if sql.contains("FROM app_files") {
+                                } else if sql.contains("FROM available_app_files") {
                                     "app_id IN (SELECT a.id FROM apps a JOIN titles t ON a.title_id=t.id WHERE t.title_id IN (SELECT value FROM json_each(?1)))"
                                 } else if sql.contains("FROM files") {
                                     "id IN (SELECT af.file_id FROM app_files af JOIN apps a ON af.app_id=a.id JOIN titles t ON a.title_id=t.id WHERE t.title_id IN (SELECT value FROM json_each(?1)))"
@@ -610,7 +613,7 @@ impl GraphData {
                             Vec::new()
                         };
                         let links_found = if hydrate_files {
-                            query(conn, "SELECT app_id,file_id FROM app_files", &scope_json)?
+                            query(conn, "SELECT app_id,file_id FROM available_app_files", &scope_json)?
                         } else {
                             Vec::new()
                         };
@@ -626,13 +629,14 @@ impl GraphData {
                         )?;
                         let libs = if hydrate_files {
                             let mut lib_stmt = conn
-                                .prepare("SELECT id, path, last_scan FROM libraries ORDER BY id")?;
+                                .prepare("SELECT id, path, last_scan, unavailable_since FROM libraries ORDER BY id")?;
                             let rows = lib_stmt
                                 .query_map([], |r| {
                                     Ok((
                                         r.get::<_, i64>(0)?,
                                         r.get::<_, String>(1)?,
                                         r.get::<_, Option<i64>>(2)?,
+                            r.get::<_,Option<String>>(3)?,
                                     ))
                                 })?
                                 .collect::<Result<Vec<_>, _>>()?;
@@ -689,8 +693,8 @@ impl GraphData {
                     .or_default()
                     .push(link["file_id"].to_string());
             }
-            for (id, path, last_scan) in libs {
-                data.libraries.push(json!({"id":id.to_string(),"path":path,"lastScan":last_scan.map(|n|n.to_string())}));
+            for (id, path, last_scan, unavailable_since) in libs {
+                data.libraries.push(json!({"id":id.to_string(),"path":path,"unavailableSince":unavailable_since,"lastScan":last_scan.map(|n|n.to_string())}));
             }
             let stored_by_id: std::collections::HashMap<i64, Value> = stored_files
                 .into_iter()

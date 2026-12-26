@@ -510,22 +510,49 @@ async fn execute(state: &AppState, id: i64, name: &str, input: Value) -> anyhow:
     if cancelled(storage, id).await {
         bail!("Task cancelled");
     }
+    if matches!(name, "add_file" | "handle_file_added" | "handle_file_moved") {
+        if let Some(path) = scope["library_path"].as_str() {
+            if storage
+                .get_library_by_path(path)
+                .await?
+                .is_some_and(|lib| lib.unavailable_since.is_some())
+            {
+                return Ok(json!({"success":true}));
+            }
+        }
+    }
     match name {
         "scan_library" => {
             input["library_path"].as_str().context("library_path is required")?;
             let roots = task_roots(state, &scope).await?;
             for root in roots {
-                let files = crate::scanner::scan_library(&root).await?;
-                let root_text = root.to_string_lossy().into_owned();
-                storage
-                    .with_connection(move |conn| {
-                        conn.execute(
-                            "INSERT INTO libraries(path) VALUES(?1) ON CONFLICT DO NOTHING",
-                            [root_text],
-                        )?;
-                        Ok(())
-                    })
-                    .await?;
+                let library = storage.get_library_by_path(root.to_string_lossy()).await?;
+                let recovering =
+                    library.as_ref().is_some_and(|lib| lib.unavailable_since.is_some());
+                let files = match crate::scanner::scan_library(&root).await {
+                    Ok(files) => files,
+                    Err(crate::scanner::ScanError::MissingRoot(_)) => Vec::new(),
+                    Err(error) => return Err(error.into()),
+                };
+                if files.is_empty() || recovering {
+                    let files =
+                        crate::identifier::identify_files(&root, files, &state.keys_path).await;
+                    let returned = !files.is_empty();
+                    let restored = storage.reconcile_library_scan(root.clone(), files).await?;
+                    state.replace_library(&root, restored).await;
+                    if recovering && returned {
+                        child(storage, id, "process_library", json!({"library_path":root})).await?;
+                    }
+                    continue;
+                }
+                if library.is_none() {
+                    storage
+                        .upsert_library(crate::storage::NewLibrary {
+                            path: root.to_string_lossy().into_owned(),
+                            last_scan: None,
+                        })
+                        .await?;
+                }
                 for file in files {
                     let path = root.join(file.relative_path);
                     if file_changed(storage, &root, &path).await? {
@@ -764,7 +791,7 @@ impl TaskFile {
 async fn selected_files(storage: &Storage, scope: &Value) -> anyhow::Result<Vec<TaskFile>> {
     let scope = scope.to_string();
     Ok(storage.with_connection(move |conn| {
-        let mut stmt = conn.prepare("SELECT f.id,l.path,f.path,f.identification_type,f.identification_attempts,f.organized,f.signature_valid,f.hash_valid,f.hash_modified FROM files f JOIN libraries l ON l.id=f.library_id WHERE (json_extract(?1,'$.library_path') IS NULL OR l.path=json_extract(?1,'$.library_path')) AND (json_extract(?1,'$.file_id') IS NULL OR f.id=json_extract(?1,'$.file_id')) AND (json_extract(?1,'$.title_id') IS NULL OR f.title_id=json_extract(?1,'$.title_id') OR EXISTS(SELECT 1 FROM app_files af JOIN apps a ON a.id=af.app_id JOIN titles t ON t.id=a.title_id WHERE af.file_id=f.id AND t.title_id=json_extract(?1,'$.title_id'))) ORDER BY f.id")?;
+        let mut stmt = conn.prepare("SELECT f.id,l.path,f.path,f.identification_type,f.identification_attempts,f.organized,f.signature_valid,f.hash_valid,f.hash_modified FROM files f JOIN libraries l ON l.id=f.library_id WHERE l.unavailable_since IS NULL AND (json_extract(?1,'$.library_path') IS NULL OR l.path=json_extract(?1,'$.library_path')) AND (json_extract(?1,'$.file_id') IS NULL OR f.id=json_extract(?1,'$.file_id')) AND (json_extract(?1,'$.title_id') IS NULL OR f.title_id=json_extract(?1,'$.title_id') OR EXISTS(SELECT 1 FROM app_files af JOIN apps a ON a.id=af.app_id JOIN titles t ON t.id=a.title_id WHERE af.file_id=f.id AND t.title_id=json_extract(?1,'$.title_id'))) ORDER BY f.id")?;
         let rows = stmt.query_map([scope], |r| Ok(TaskFile {
             id:r.get(0)?,root:std::path::PathBuf::from(r.get::<_,String>(1)?),path:std::path::PathBuf::from(r.get::<_,String>(2)?),identification:r.get(3)?,attempts:r.get(4)?,organized:r.get(5)?,signature:r.get(6)?,hash:r.get(7)?,modified:r.get(8)?,
         }))?;
@@ -823,10 +850,11 @@ async fn file_changed(
     let relative = checked_relative(root, path)?.to_string_lossy().into_owned();
     let root = root.to_string_lossy().into_owned();
     let metadata = std::fs::metadata(path)?;
+    let inode = crate::scanner::file_identity(&metadata);
     let size = i64::try_from(metadata.len())?;
     let mtime = metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs_f64();
     Ok(storage.with_connection(move |conn| {
-        Ok(!conn.query_row("SELECT EXISTS(SELECT 1 FROM files f JOIN libraries l ON l.id=f.library_id WHERE l.path=?1 AND f.path=?2 AND f.size=?3 AND f.mtime=?4)", params![root,relative,size,mtime], |r| r.get::<_,bool>(0))?)
+        Ok(!conn.query_row("SELECT EXISTS(SELECT 1 FROM files f JOIN libraries l ON l.id=f.library_id WHERE l.path=?1 AND f.path=?2 AND f.size=?3 AND f.mtime=?4 AND f.inode IS ?5)", params![root,relative,size,mtime,inode], |r| r.get::<_,bool>(0))?)
     }).await?)
 }
 
@@ -835,10 +863,9 @@ async fn persist_file(
     file: crate::catalog::ContentFile,
     existing: Option<i64>,
 ) -> anyhow::Result<i64> {
-    let mtime = std::fs::metadata(file.library_root.join(&file.relative_path))?
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs_f64();
+    let metadata = std::fs::metadata(file.library_root.join(&file.relative_path))?;
+    let inode = crate::scanner::file_identity(&metadata);
+    let mtime = metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs_f64();
     let id = storage.with_connection(move |conn| {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let root = file.library_root.to_string_lossy();
@@ -856,20 +883,41 @@ async fn persist_file(
         }
         if let Some(id) = existing {
             tx.execute("UPDATE files SET path=?2 WHERE id=?1", params![id,path])?;
+        } else {
+            crate::storage::reconcile_case_rename(&tx,library,&file.library_root,&path,inode)?;
         }
         tx.execute("INSERT INTO files(library_id,path,folder,name,ext,size,compressed) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(library_id,path) DO NOTHING", params![library,path,folder,file.name,ext,i64::try_from(file.size).unwrap_or(i64::MAX),matches!(ext.as_str(),"nsz"|"xcz")])?;
         let id: i64 = tx.query_row("SELECT id FROM files WHERE library_id=?1 AND path=?2",params![library,path],|r|r.get(0))?;
-        tx.execute("UPDATE files SET folder=?2,name=?3,ext=?4,size=?5,compressed=?6,title_id=?7,identification_status=?8,identification_type=?9,identification_attempts=identification_attempts+1,identification_error=?10,last_attempt=unixepoch(),nb_content=?11,multicontent=?12,signature_valid=CASE WHEN mtime IS NOT ?13 OR size!=?5 THEN NULL ELSE signature_valid END,hash_valid=CASE WHEN mtime IS NOT ?13 OR size!=?5 THEN NULL ELSE hash_valid END,hash_modified=CASE WHEN mtime IS NOT ?13 OR size!=?5 THEN NULL ELSE hash_modified END,verification_error=CASE WHEN mtime IS NOT ?13 OR size!=?5 THEN NULL ELSE verification_error END,verified_at=CASE WHEN mtime IS NOT ?13 OR size!=?5 THEN NULL ELSE verified_at END,organized=CASE WHEN mtime IS NOT ?13 OR size!=?5 THEN 0 ELSE organized END,mtime=?13,added_at=COALESCE(added_at,strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=?1",params![id,folder,file.name,ext,i64::try_from(file.size).unwrap_or(i64::MAX),matches!(ext.as_str(),"nsz"|"xcz"),identities.first().map(|identity|&identity.title_id),if identities.is_empty(){"unknown"}else{"identified"},if file.identified_contents.is_empty(){"filename"}else{"cnmt"},identities.is_empty().then_some("Could not determine App ID"),i64::try_from(identities.len()).unwrap_or(i64::MAX),identities.len()>1,mtime])?;
+        tx.execute("UPDATE files SET folder=?2,name=?3,ext=?4,size=?5,compressed=?6,title_id=?7,identification_status=?8,identification_type=?9,identification_attempts=identification_attempts+1,identification_error=?10,last_attempt=unixepoch(),nb_content=?11,multicontent=?12,signature_valid=CASE WHEN mtime IS NOT ?13 OR size!=?5 OR (inode IS NOT NULL AND inode IS NOT ?14) THEN NULL ELSE signature_valid END,hash_valid=CASE WHEN mtime IS NOT ?13 OR size!=?5 OR (inode IS NOT NULL AND inode IS NOT ?14) THEN NULL ELSE hash_valid END,hash_modified=CASE WHEN mtime IS NOT ?13 OR size!=?5 OR (inode IS NOT NULL AND inode IS NOT ?14) THEN NULL ELSE hash_modified END,verification_error=CASE WHEN mtime IS NOT ?13 OR size!=?5 OR (inode IS NOT NULL AND inode IS NOT ?14) THEN NULL ELSE verification_error END,verified_at=CASE WHEN mtime IS NOT ?13 OR size!=?5 OR (inode IS NOT NULL AND inode IS NOT ?14) THEN NULL ELSE verified_at END,organized=CASE WHEN mtime IS NOT ?13 OR size!=?5 OR (inode IS NOT NULL AND inode IS NOT ?14) THEN 0 ELSE organized END,inode=?14,mtime=?13,added_at=COALESCE(added_at,strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=?1",params![id,folder,file.name,ext,i64::try_from(file.size).unwrap_or(i64::MAX),matches!(ext.as_str(),"nsz"|"xcz"),identities.first().map(|identity|&identity.title_id),if identities.is_empty(){"unknown"}else{"identified"},if file.identified_contents.is_empty(){"filename"}else{"cnmt"},identities.is_empty().then_some("Could not determine App ID"),i64::try_from(identities.len()).unwrap_or(i64::MAX),identities.len()>1,mtime,inode])?;
         tx.execute("DELETE FROM app_files WHERE file_id=?1",[id])?;
         for identity in identities {
             tx.execute("INSERT INTO apps(title_id,app_id,app_version,app_type,owned) VALUES((SELECT id FROM titles WHERE title_id=?1),?2,?3,?4,1) ON CONFLICT(app_id,app_version) DO UPDATE SET owned=1",params![identity.title_id,identity.app_id,identity.version.to_string(),kind(identity.kind)])?;
             tx.execute("INSERT OR IGNORE INTO app_files(app_id,file_id) SELECT id,?1 FROM apps WHERE app_id=?2 AND app_version=?3",params![id,identity.app_id,identity.version.to_string()])?;
         }
-        tx.execute("UPDATE apps SET owned=EXISTS(SELECT 1 FROM app_files WHERE app_id=apps.id)",[])?;
+        tx.execute("UPDATE apps SET owned=EXISTS(SELECT 1 FROM available_app_files WHERE app_id=apps.id)",[])?;
         tx.commit()?;
         Ok(id)
     }).await?;
     Ok(id)
+}
+
+// A queued cleanup can run after a mount disappears but before its watcher event.
+async fn unavailable(
+    state: &AppState,
+    storage: &Storage,
+    root: &std::path::Path,
+) -> anyhow::Result<bool> {
+    if root.is_dir() {
+        for entry in walkdir::WalkDir::new(root) {
+            let entry = entry?;
+            if entry.file_type().is_file() && crate::scanner::is_supported_content(entry.path()) {
+                return Ok(false);
+            }
+        }
+    }
+    storage.reconcile_library_scan(root.to_path_buf(), Vec::new()).await?;
+    state.replace_library(root, Vec::new()).await;
+    Ok(true)
 }
 
 async fn publish_file(state: &AppState, file: Option<crate::catalog::ContentFile>, id: i64) {
@@ -893,6 +941,9 @@ async fn process_file(
 ) -> anyhow::Result<()> {
     let path = pending.root.join(&pending.path);
     if !path.try_exists()? {
+        if unavailable(state, storage, &pending.root).await? {
+            return Ok(());
+        }
         storage.delete_file(pending.id).await?;
         state.titledb.set_extracted_overrides(storage.extracted_title_records().await?).await?;
         publish_file(state, None, pending.id).await;
@@ -1054,23 +1105,30 @@ async fn process_file(
                 bail!("Task cancelled");
             }
             std::fs::create_dir_all(parent)?;
-            let linked = match std::fs::hard_link(&path, &destination) {
-                Ok(()) => true,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::Unsupported
-                            | std::io::ErrorKind::PermissionDenied
-                            | std::io::ErrorKind::CrossesDevices
-                    ) =>
-                {
-                    if destination.try_exists()? {
-                        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+            let linked = if crate::organizer::same_case_alias(&path, &destination) {
+                std::fs::rename(&path, &destination)?;
+                false
+            } else {
+                match std::fs::hard_link(&path, &destination) {
+                    Ok(()) => true,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Unsupported
+                                | std::io::ErrorKind::PermissionDenied
+                                | std::io::ErrorKind::CrossesDevices
+                        ) =>
+                    {
+                        if destination.try_exists()? {
+                            return Err(
+                                std::io::Error::from(std::io::ErrorKind::AlreadyExists).into()
+                            );
+                        }
+                        std::fs::rename(&path, &destination)?;
+                        false
                     }
-                    std::fs::rename(&path, &destination)?;
-                    false
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) => return Err(error.into()),
             };
             file.relative_path = target.destination;
             file.name =
@@ -1137,20 +1195,11 @@ async fn lifecycle(
                 storage.delete_library(library.id).await?;
             }
         }
-        let files = state
-            .catalog
-            .read()
-            .await
-            .files()
-            .iter()
-            .filter(|file| file.library_root != std::path::Path::new(path))
-            .cloned()
-            .collect();
-        *state.catalog.write().await = crate::catalog::Catalog::from_files(files);
+        state.replace_library(std::path::Path::new(path), Vec::new()).await;
         storage
             .with_connection(|conn| {
                 conn.execute(
-                    "UPDATE apps SET owned=EXISTS(SELECT 1 FROM app_files WHERE app_id=apps.id)",
+                    "UPDATE apps SET owned=EXISTS(SELECT 1 FROM available_app_files WHERE app_id=apps.id)",
                     [],
                 )?;
                 Ok(())
@@ -1167,6 +1216,9 @@ async fn lifecycle(
         for file in selected_files(storage, &task_scope(input)?).await? {
             let full = file.root.join(&file.path);
             if full == path || (name == "handle_dir_deleted" && full.starts_with(path)) {
+                if unavailable(state, storage, &file.root).await? {
+                    continue;
+                }
                 if cancelled(storage, id).await {
                     bail!("Task cancelled");
                 }
@@ -1244,12 +1296,36 @@ async fn update_title_flags(storage: &Storage, scope: &Value) -> anyhow::Result<
     storage.with_connection(move |conn| {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for (id, _) in titles {
-            tx.execute("UPDATE apps SET owned=EXISTS(SELECT 1 FROM app_files WHERE app_id=apps.id) WHERE title_id=?1",[id])?;
+            tx.execute("UPDATE apps SET owned=EXISTS(SELECT 1 FROM available_app_files WHERE app_id=apps.id) WHERE title_id=?1",[id])?;
             tx.execute("UPDATE titles SET have_base=EXISTS(SELECT 1 FROM apps WHERE title_id=?1 AND app_type='BASE' AND owned=1),up_to_date=NOT EXISTS(SELECT 1 FROM apps WHERE title_id=?1 AND app_type='UPDATE') OR COALESCE((SELECT MAX(CAST(app_version AS INTEGER)) FROM apps WHERE title_id=?1 AND app_type='UPDATE' AND owned=1),-1)>=(SELECT MAX(CAST(app_version AS INTEGER)) FROM apps WHERE title_id=?1 AND app_type='UPDATE'),complete=NOT EXISTS(SELECT 1 FROM apps a WHERE a.title_id=?1 AND a.app_type='DLC' AND a.owned=0 AND NOT EXISTS(SELECT 1 FROM apps newer WHERE newer.title_id=a.title_id AND newer.app_id=a.app_id AND CAST(newer.app_version AS INTEGER)>CAST(a.app_version AS INTEGER))) WHERE id=?1",[id])?;
         }
         tx.commit()?;
         Ok(())
     }).await?;
+    Ok(())
+}
+
+async fn clean_empty_folders(
+    storage: &Storage,
+    id: i64,
+    root: std::path::PathBuf,
+) -> anyhow::Result<()> {
+    if storage
+        .get_library_by_path(root.to_string_lossy())
+        .await?
+        .is_some_and(|lib| lib.unavailable_since.is_some())
+    {
+        return Ok(());
+    }
+    for entry in walkdir::WalkDir::new(root).min_depth(1).contents_first(true) {
+        let entry = entry?;
+        if cancelled(storage, id).await {
+            bail!("Task cancelled");
+        }
+        if entry.file_type().is_dir() && std::fs::read_dir(entry.path())?.next().is_none() {
+            std::fs::remove_dir(entry.path())?;
+        }
+    }
     Ok(())
 }
 
@@ -1268,17 +1344,7 @@ async fn maintain(
             && scope.get("title_id").is_none()
         {
             for root in task_roots(state, scope).await? {
-                for entry in walkdir::WalkDir::new(root).min_depth(1).contents_first(true) {
-                    let entry = entry?;
-                    if cancelled(storage, id).await {
-                        bail!("Task cancelled");
-                    }
-                    if entry.file_type().is_dir()
-                        && std::fs::read_dir(entry.path())?.next().is_none()
-                    {
-                        std::fs::remove_dir(entry.path())?;
-                    }
-                }
+                clean_empty_folders(storage, id, root).await?;
             }
         }
         if management.delete_older_updates {
@@ -1290,12 +1356,21 @@ async fn maintain(
     let titles = selected_titles(storage, scope).await?;
     let mut files = selected_files(storage, scope).await?;
     files.sort_by_key(|file| file.root.join(&file.path).exists());
+    let mut checked = std::collections::HashMap::new();
     for file in files {
         if cancelled(storage, id).await {
             bail!("Task cancelled");
         }
         let path = file.root.join(&file.path);
         let missing = !path.try_exists()?;
+        if missing {
+            if !checked.contains_key(&file.root) {
+                checked.insert(file.root.clone(), unavailable(state, storage, &file.root).await?);
+            }
+            if checked[&file.root] {
+                continue;
+            }
+        }
         let outdated = if name == "remove_outdated_updates" && !missing {
             let file_id = file.id;
             let replacements = storage.with_connection(move |conn| {
@@ -1387,7 +1462,7 @@ pub async fn queue_pipeline(state: &AppState) -> anyhow::Result<()> {
     let management = state.settings.read().await.library.management.clone();
     let depth = management.verification.depth.clone();
     let pending=storage.with_connection(move |conn| {
-        let mut stmt=conn.prepare("SELECT id,compressed,signature_valid,hash_valid,hash_modified,identification_type FROM files")?;
+        let mut stmt=conn.prepare("SELECT id,compressed,signature_valid,hash_valid,hash_modified,identification_type FROM files WHERE library_id IN (SELECT id FROM libraries WHERE unavailable_since IS NULL)")?;
         let rows=stmt.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?,r.get::<_,Option<bool>>(2)?,r.get::<_,Option<bool>>(3)?,r.get::<_,Option<bool>>(4)?,r.get::<_,Option<String>>(5)?)))?;
         Ok(rows.collect::<Result<Vec<_>,_>>()?)
     }).await?;
@@ -1503,8 +1578,9 @@ fn extraction_fingerprint(
         info.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let key_bytes = std::fs::read(keys).unwrap_or_default();
     Ok(format!(
-        "{}:{modified}:{}:{}/{}",
+        "{}:{modified}:{:?}:{}:{}/{}",
         info.len(),
+        crate::scanner::file_identity(&info),
         hex::encode(sha2::Sha256::digest(key_bytes)),
         locale.region,
         locale.language
@@ -1585,6 +1661,15 @@ mod tests {
         ));
         let mut bytes = Vec::new();
         image.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)?;
+        assert!(
+            crate::media::ingest(&state, "0100000000000000", "icon", 0, "png", &bytes)
+                .await
+                .is_err()
+        );
+        bytes.clear();
+        image
+            .to_rgb8()
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg)?;
         let slot = crate::media::ingest(
             &state,
             "0100000000000000",
@@ -1599,7 +1684,7 @@ mod tests {
         assert_eq!(std::fs::read(root.join("original").join(filename))?, bytes);
         let thumb = image::load_from_memory(&std::fs::read(root.join("thumb").join(filename))?)?;
         assert_eq!(thumb.dimensions(), (176, 88));
-        assert!(thumb.color().has_alpha());
+        assert_eq!(image::guess_format(&bytes)?, image::ImageFormat::Jpeg);
         let mut title =
             json!({"titleId":"0100000000000000","iconUrl":"https://offline.invalid/icon"});
         crate::media::attach(storage, &mut title).await?;
@@ -1822,6 +1907,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unavailable_library_retains_verification_until_replacement() -> anyhow::Result<()> {
+        let (dir, state) = test_state().await?;
+        let root = &state.library_root;
+        let storage = state.storage.as_ref().context("missing storage")?;
+        let path = root.join("Game [0100000000000000][v0].nsp");
+        let parked = dir.path().join("parked");
+        std::fs::write(&path, b"old")?;
+        let scope = json!({"library_path":root});
+        run_task(&state, "scan_library", scope.clone()).await?;
+        drain(&state).await?;
+        let id = selected_files(storage, &scope).await?[0].id;
+        storage
+            .with_connection(move |conn| {
+                conn.execute("UPDATE files SET signature_valid=1,hash_valid=1 WHERE id=?1", [id])?;
+                Ok(())
+            })
+            .await?;
+        std::fs::rename(root, &parked)?;
+        run_task(&state, "remove_missing_files", scope.clone()).await?;
+        assert!(storage.get_file(id).await?.is_some());
+        for empty in [false, true] {
+            if empty {
+                std::fs::create_dir(root)?;
+            }
+            run_task(&state, "scan_library", scope.clone()).await?;
+            drain(&state).await?;
+            assert!(
+                storage
+                    .get_library_by_path(root.to_string_lossy())
+                    .await?
+                    .context("missing library")?
+                    .unavailable_since
+                    .is_some()
+            );
+            assert!(state.catalog.read().await.files().is_empty());
+            assert!(selected_files(storage, &scope).await?.is_empty());
+            assert!(storage.get_file(id).await?.is_some());
+        }
+        std::fs::remove_dir(root)?;
+        std::fs::rename(&parked, root)?;
+        run_task(&state, "scan_library", scope.clone()).await?;
+        drain(&state).await?;
+        let file = selected_files(storage, &scope).await?.remove(0);
+        assert_eq!((file.id, file.signature, file.hash), (id, Some(true), Some(true)));
+        assert_eq!(state.catalog.read().await.files().len(), 1);
+        #[cfg(unix)]
+        {
+            let replacement = root.join("replacement.tmp");
+            std::fs::write(&replacement, b"new")?;
+            std::fs::File::open(&replacement)?.set_modified(path.metadata()?.modified()?)?;
+            std::fs::rename(replacement, &path)?;
+            run_task(&state, "scan_library", scope.clone()).await?;
+            drain(&state).await?;
+            let file = selected_files(storage, &scope).await?.remove(0);
+            assert_eq!((file.id, file.signature, file.hash), (id, None, None));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn single_file_jobs_preserve_siblings_and_changed_file_id() -> anyhow::Result<()> {
         let (_dir, state) = test_state().await?;
         let storage = state.storage.as_ref().context("missing storage")?;
@@ -1928,6 +2073,26 @@ mod tests {
             vec![("process_file".into(), "pending".into())]
         );
         assert_eq!(drain(&state).await?, 5);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn case_only_directory_rename_keeps_file_id() -> anyhow::Result<()> {
+        let (_dir, state) = test_state().await?;
+        let root = &state.library_root;
+        std::fs::create_dir(root.join("games"))?;
+        std::fs::write(root.join("games/Game.nsp"), b"game")?;
+        let scope = json!({"library_path":root});
+        run_task(&state, "scan_library", scope.clone()).await?;
+        drain(&state).await?;
+        let id = state.catalog.read().await.files()[0].id;
+        std::fs::rename(root.join("games"), root.join("Games"))?;
+        run_task(&state, "scan_library", scope).await?;
+        drain(&state).await?;
+        let catalog = state.catalog.read().await;
+        assert_eq!(catalog.files().len(), 1);
+        assert_eq!(catalog.files()[0].id, id);
+        assert_eq!(catalog.files()[0].relative_path, std::path::Path::new("Games/Game.nsp"));
         Ok(())
     }
 
@@ -2114,6 +2279,7 @@ mod tests {
             })
             .await?;
         assert!(complete);
+        std::fs::write(state.library_root.join("sibling.nsp"), b"still mounted")?;
         std::fs::remove_file(&path)?;
         run_task(&state, "remove_missing_files", json!({"file_id":file_id})).await?;
         assert!(storage.get_file(file_id).await?.is_none());

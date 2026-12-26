@@ -253,16 +253,16 @@ mod native_tests {
         let directory = tempdir()?;
         let mut original = Vec::new();
         image::DynamicImage::new_rgb8(800, 450)
-            .write_to(&mut std::io::Cursor::new(&mut original), image::ImageFormat::Png)?;
+            .write_to(&mut std::io::Cursor::new(&mut original), image::ImageFormat::Jpeg)?;
         let bytes = original.clone();
         let upstream = TestServer::builder().http_transport().build(axum::Router::new().route(
-            "/image.png",
+            "/image.jpg",
             axum::routing::get(move || {
                 let bytes = bytes.clone();
                 async move { bytes }
             }),
         ))?;
-        let url = upstream.server_url("/image.png")?.to_string();
+        let url = upstream.server_url("/image.jpg")?.to_string();
         let mut state = test_app_state(
             Catalog::from_files(vec![]),
             directory.path().into(),
@@ -293,7 +293,7 @@ mod native_tests {
             response["data"]["title"]["banner"]["url"].as_str().context("Missing artwork")?;
         let image = server.get(image_url).await;
         image.assert_status_ok();
-        assert_eq!(image.header("content-type"), "image/png");
+        assert_eq!(image.header("content-type"), "image/jpeg");
         let decoded = image::load_from_memory(image.as_bytes())?;
         assert_eq!((decoded.width(), decoded.height()), (320, 180));
         drop(upstream);
