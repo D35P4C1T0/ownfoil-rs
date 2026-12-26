@@ -118,6 +118,7 @@ async fn main() -> anyhow::Result<()> {
         sessions: SessionStore::new(24),
         titledb,
         titles_cache: Arc::new(RwLock::new(None)),
+        shop_sections_cache: Arc::new(RwLock::new(Vec::new())),
         data_dir: config.data_dir,
         titledb_progress_tx,
     };

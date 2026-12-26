@@ -557,7 +557,10 @@ mod container_tests {
         ncz.extend_from_slice(&0x8000u64.to_le_bytes());
         ncz.extend_from_slice(&1u64.to_le_bytes());
         ncz.extend_from_slice(&[0; 40]);
-        ncz.extend(zstd::stream::encode_all(&bytes[0x4000..], 3).unwrap());
+        ncz.extend(structured_zstd::encoding::compress_to_vec(
+            &bytes[0x4000..],
+            structured_zstd::encoding::CompressionLevel::from_level(3),
+        ));
         let mut container = Vec::new();
         container.extend_from_slice(b"PFS0");
         container.extend_from_slice(&1u32.to_le_bytes());

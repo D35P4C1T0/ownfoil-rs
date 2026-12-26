@@ -2,5 +2,14 @@
 members = ["ownfoil-rs"]
 resolver = "2"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.release]
+strip = "symbols"
+
 [patch.crates-io]
 nx-archive = { path = "ownfoil-rs/third_party/nx-archive" }

@@ -6,7 +6,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::{Mutex, broadcast};
@@ -170,12 +170,77 @@ impl Drop for RefreshGuard {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct FlatLowerStrings {
+    buf: Vec<u8>,
+    ends: Vec<u32>,
+}
+
+impl FlatLowerStrings {
+    fn with_capacity(count: usize, bytes: usize) -> Self {
+        Self { buf: Vec::with_capacity(bytes), ends: Vec::with_capacity(count) }
+    }
+
+    fn push(&mut self, value: Option<&str>) {
+        if let Some(text) = value {
+            let lower = text.to_lowercase();
+            for &b in lower.as_bytes() {
+                if b != 0 {
+                    self.buf.push(b);
+                }
+            }
+        }
+        self.buf.push(0);
+        self.ends.push(u32::try_from(self.buf.len()).unwrap_or(u32::MAX));
+    }
+
+    /// Sweep the contiguous lowercased buffer once with SIMD `memmem` and map
+    /// each match back to its unique row index via binary search on `ends`.
+    pub fn find_indices(&self, needle_lower: &str) -> Vec<usize> {
+        let needle = needle_lower.as_bytes();
+        if needle.is_empty() || needle.contains(&0) || self.buf.is_empty() {
+            return Vec::new();
+        }
+        let finder = memchr::memmem::Finder::new(needle);
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < self.buf.len() {
+            let Some(rel) = finder.find(&self.buf[pos..]) else {
+                break;
+            };
+            let hit = pos + rel;
+            let hit_u32 = u32::try_from(hit).unwrap_or(u32::MAX);
+            let idx = self.ends.partition_point(|&end| end <= hit_u32);
+            if idx < self.ends.len() {
+                out.push(idx);
+                pos = self.ends[idx] as usize;
+            } else {
+                break;
+            }
+        }
+        out
+    }
+}
+
+/// Cached normalized `TitleDB` records, O(1) index, and flat search columns.
+#[derive(Debug, Clone, Default)]
+pub struct TitleRecordCache {
+    pub records: Arc<Vec<serde_json::Value>>,
+    pub index: Arc<HashMap<String, usize>>,
+    pub names: Arc<Vec<Option<Box<str>>>>,
+    pub names_lower: Arc<FlatLowerStrings>,
+    pub publishers: Arc<Vec<Option<Box<str>>>>,
+    pub title_ids: Arc<Vec<Box<str>>>,
+}
+
 /// Lazy-loaded `TitleDB` cache. Loads from disk on first access, refreshes in background.
 #[derive(Debug, Clone)]
 pub struct TitleDb {
     inner: Arc<Mutex<TitleDbInner>>,
     refreshing: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    base_generation: Arc<AtomicU64>,
+    cached_title_count: Arc<AtomicUsize>,
 }
 
 #[derive(Debug)]
@@ -185,6 +250,10 @@ struct TitleDbInner {
     data_dir: PathBuf,
     last_refresh: Option<std::time::Instant>,
     progress_tx: Option<broadcast::Sender<String>>,
+    records_cache: Option<(u64, TitleRecordCache)>,
+    record_id_cache: (u64, HashMap<String, Option<serde_json::Value>>),
+    summary_cache: (u64, HashMap<String, Option<TitleInfo>>),
+    versions_cache: (u64, HashMap<String, Option<TitleVersionInfo>>),
 }
 
 #[allow(dead_code)]
@@ -201,6 +270,7 @@ impl TitleDb {
         if let Err(error) = replace_titles(&mut db, &map) {
             panic!("in-memory TitleDB rejected fixtures: {error}");
         }
+        let count = title_count(&db);
         Self {
             inner: Arc::new(Mutex::new(TitleDbInner {
                 db,
@@ -208,9 +278,15 @@ impl TitleDb {
                 data_dir: PathBuf::from("."),
                 last_refresh: None,
                 progress_tx: None,
+                records_cache: None,
+                record_id_cache: (0, HashMap::new()),
+                summary_cache: (0, HashMap::new()),
+                versions_cache: (0, HashMap::new()),
             })),
             refreshing: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(1)),
+            base_generation: Arc::new(AtomicU64::new(1)),
+            cached_title_count: Arc::new(AtomicUsize::new(count)),
         }
     }
 
@@ -227,9 +303,15 @@ impl TitleDb {
                 data_dir: PathBuf::from("."),
                 last_refresh: None,
                 progress_tx: None,
+                records_cache: None,
+                record_id_cache: (0, HashMap::new()),
+                summary_cache: (0, HashMap::new()),
+                versions_cache: (0, HashMap::new()),
             })),
             refreshing: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(1)),
+            base_generation: Arc::new(AtomicU64::new(1)),
+            cached_title_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -266,7 +348,8 @@ impl TitleDb {
                 }
             }
         }
-        let initial_generation = u64::from(title_count(&db) > 0);
+        let count = title_count(&db);
+        let initial_generation = u64::from(count > 0);
         Self {
             inner: Arc::new(Mutex::new(TitleDbInner {
                 db,
@@ -274,9 +357,15 @@ impl TitleDb {
                 data_dir,
                 last_refresh: None,
                 progress_tx,
+                records_cache: None,
+                record_id_cache: (0, HashMap::new()),
+                summary_cache: (0, HashMap::new()),
+                versions_cache: (0, HashMap::new()),
             })),
             refreshing: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(initial_generation)),
+            base_generation: Arc::new(AtomicU64::new(initial_generation)),
+            cached_title_count: Arc::new(AtomicUsize::new(count)),
         }
     }
 
@@ -289,58 +378,126 @@ impl TitleDb {
     pub async fn lookup(&self, title_id: &str) -> Option<TitleInfo> {
         let normalized = title_id.to_ascii_uppercase();
         let guard = self.inner.lock().await;
-        let mut merged = serde_json::Map::new();
-        // The tagged upstream schema orders sources custom > titledb > extract.
-        for table in ["extracted_titles", "titles", "custom_titles"] {
-            let sql = format!("SELECT record FROM {table} WHERE id=?1");
-            if let Ok(Some(raw)) =
-                guard.db.query_row(&sql, [&normalized], |row| row.get::<_, String>(0)).optional()
-            {
-                if let Ok(record) =
-                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
-                {
-                    for (key, value) in record {
-                        if !value.is_null() && value.as_str() != Some("") {
-                            merged.insert(key, value);
-                        }
-                    }
+        let info = lookup_one_locked(&guard.db, &normalized);
+        drop(guard);
+        info
+    }
+
+    /// Lightweight lookup returning only `name`, `icon_url`, and `banner_url` without
+    /// deserializing the full 4 KB `titles.record` JSON blob.
+    pub async fn lookup_summary(&self, title_id: &str) -> Option<TitleInfo> {
+        let normalized = title_id.to_ascii_uppercase();
+        let generation = self.generation();
+        let mut guard = self.inner.lock().await;
+        if guard.summary_cache.0 != generation {
+            guard.summary_cache.0 = generation;
+            guard.summary_cache.1.clear();
+        }
+        if let Some(cached) = guard.summary_cache.1.get(&normalized) {
+            let info = cached.clone();
+            drop(guard);
+            return info;
+        }
+        let info = lookup_summary_one_locked(&guard.db, &normalized);
+        if guard.summary_cache.1.len() < 4096 {
+            guard.summary_cache.1.insert(normalized, info.clone());
+        }
+        drop(guard);
+        info
+    }
+
+    /// Batch lightweight summary lookup under a single lock with generation-scoped caching.
+    pub async fn lookup_summary_many(&self, title_ids: &[String]) -> HashMap<String, TitleInfo> {
+        if title_ids.is_empty() {
+            return HashMap::new();
+        }
+        let generation = self.generation();
+        let mut guard = self.inner.lock().await;
+        if guard.summary_cache.0 != generation {
+            guard.summary_cache.0 = generation;
+            guard.summary_cache.1.clear();
+        }
+        let mut out = HashMap::with_capacity(title_ids.len());
+        let mut missing = Vec::new();
+        for raw_id in title_ids {
+            let normalized = raw_id.to_ascii_uppercase();
+            if let Some(cached) = guard.summary_cache.1.get(&normalized) {
+                if let Some(info) = cached {
+                    out.insert(raw_id.clone(), info.clone());
                 }
+            } else {
+                missing.push((raw_id.clone(), normalized));
             }
-            if table == "titles" {
-                if let Ok(Some((icon, banner, name))) = guard
-                    .db
-                    .query_row(
-                        "SELECT icon_url,banner_url,name FROM titles WHERE id=?1",
-                        [&normalized],
-                        |row| {
-                            Ok((
-                                row.get::<_, Option<String>>(0)?,
-                                row.get::<_, Option<String>>(1)?,
-                                row.get::<_, Option<String>>(2)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                {
-                    for (key, value) in [("iconUrl", icon), ("bannerUrl", banner), ("name", name)] {
-                        if let Some(value) = value.filter(|value| !value.is_empty()) {
-                            merged.insert(key.into(), value.into());
+        }
+        if !missing.is_empty() {
+            let fetched = {
+                if let (Ok(mut extracted_stmt), Ok(mut titles_stmt), Ok(mut custom_stmt)) = (
+                    guard.db.prepare("SELECT record FROM extracted_titles WHERE id=?1"),
+                    guard.db.prepare("SELECT icon_url,banner_url,name FROM titles WHERE id=?1"),
+                    guard.db.prepare("SELECT record FROM custom_titles WHERE id=?1"),
+                ) {
+                    let mut fetched = Vec::with_capacity(missing.len());
+                    for (raw_id, normalized) in missing {
+                        let info = lookup_summary_with_stmts(
+                            &mut extracted_stmt,
+                            &mut titles_stmt,
+                            &mut custom_stmt,
+                            &normalized,
+                        );
+                        if let Some(ref found) = info {
+                            out.insert(raw_id, found.clone());
                         }
+                        fetched.push((normalized, info));
                     }
+                    fetched
+                } else {
+                    Vec::new()
+                }
+            };
+            for (normalized, info) in fetched {
+                if guard.summary_cache.1.len() < 4096 {
+                    guard.summary_cache.1.insert(normalized, info);
                 }
             }
         }
-        let info = (!merged.is_empty()).then(|| TitleInfo {
-            icon_url: merged.get("iconUrl").and_then(serde_json::Value::as_str).map(str::to_string),
-            banner_url: merged
-                .get("bannerUrl")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
-            name: merged.get("name").and_then(serde_json::Value::as_str).map(str::to_string),
-            record: merged,
-        });
         drop(guard);
-        info
+        out
+    }
+
+    /// Batch look up metadata for multiple title IDs under a single lock with prepared statements.
+    #[allow(clippy::significant_drop_tightening)] // Prepared statements borrow the locked connection.
+    pub async fn lookup_many(&self, title_ids: &[String]) -> HashMap<String, TitleInfo> {
+        if title_ids.is_empty() {
+            return HashMap::new();
+        }
+        let guard = self.inner.lock().await;
+        let Ok(mut extracted_stmt) =
+            guard.db.prepare("SELECT record FROM extracted_titles WHERE id=?1")
+        else {
+            return HashMap::new();
+        };
+        let Ok(mut titles_stmt) =
+            guard.db.prepare("SELECT record,icon_url,banner_url,name FROM titles WHERE id=?1")
+        else {
+            return HashMap::new();
+        };
+        let Ok(mut custom_stmt) = guard.db.prepare("SELECT record FROM custom_titles WHERE id=?1")
+        else {
+            return HashMap::new();
+        };
+        let mut out = HashMap::with_capacity(title_ids.len());
+        for raw_id in title_ids {
+            let normalized = raw_id.to_ascii_uppercase();
+            if let Some(info) = lookup_with_stmts(
+                &mut extracted_stmt,
+                &mut titles_stmt,
+                &mut custom_stmt,
+                &normalized,
+            ) {
+                out.insert(raw_id.clone(), info);
+            }
+        }
+        out
     }
 
     /// Replace the durable extraction projection without promoting it to custom.
@@ -405,6 +562,81 @@ impl TitleDb {
                     release_dates: serde_json::from_str(&dates).unwrap_or_default(),
                 })
             })
+    }
+
+    /// Batch lookup of known update versions with generation-scoped caching.
+    pub async fn versions_for_ids(
+        &self,
+        title_ids: &std::collections::BTreeSet<String>,
+    ) -> HashMap<String, TitleVersionInfo> {
+        if title_ids.is_empty() {
+            return HashMap::new();
+        }
+        let generation = self.base_generation();
+        let mut guard = self.inner.lock().await;
+        if guard.versions_cache.0 != generation {
+            guard.versions_cache.0 = generation;
+            guard.versions_cache.1.clear();
+        }
+        let mut out = HashMap::with_capacity(title_ids.len());
+        let mut missing = Vec::new();
+        for raw_id in title_ids {
+            let Some(normalized) = normalize_title_id(raw_id) else {
+                continue;
+            };
+            if let Some(cached) = guard.versions_cache.1.get(&normalized) {
+                if let Some(info) = cached {
+                    out.insert(raw_id.clone(), info.clone());
+                }
+            } else {
+                missing.push((raw_id.clone(), normalized));
+            }
+        }
+        if !missing.is_empty() {
+            let fetched = guard
+                .db
+                .prepare(
+                    "SELECT latest_version, versions, release_dates FROM versions WHERE title_id = ?1",
+                )
+                .map(|mut stmt| {
+                    missing
+                        .into_iter()
+                        .map(|(raw_id, normalized)| {
+                            let parsed = stmt
+                                .query_row([&normalized], |row| {
+                                    let latest: Option<i64> = row.get(0)?;
+                                    let versions: String = row.get(1)?;
+                                    Ok((latest, versions, row.get::<_, String>(2)?))
+                                })
+                                .optional()
+                                .ok()
+                                .flatten()
+                                .and_then(|(latest, versions, dates)| {
+                                    Some(TitleVersionInfo {
+                                        title_id: normalized.clone(),
+                                        latest_version: latest
+                                            .and_then(|value| u64::try_from(value).ok()),
+                                        versions: serde_json::from_str(&versions).ok()?,
+                                        release_dates: serde_json::from_str(&dates)
+                                            .unwrap_or_default(),
+                                    })
+                                });
+                            (raw_id, normalized, parsed)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            for (raw_id, normalized, parsed) in fetched {
+                if let Some(ref info) = parsed {
+                    out.insert(raw_id, info.clone());
+                }
+                if guard.versions_cache.1.len() < 2048 {
+                    guard.versions_cache.1.insert(normalized, parsed);
+                }
+            }
+        }
+        drop(guard);
+        out
     }
 
     /// Return the latest known update version for a title or application ID.
@@ -506,10 +738,13 @@ impl TitleDb {
         let inner = Arc::clone(&self.inner);
         let refreshing = RefreshGuard(Arc::clone(&self.refreshing));
         let generation = Arc::clone(&self.generation);
+        let base_generation = Arc::clone(&self.base_generation);
+        let cached_title_count = Arc::clone(&self.cached_title_count);
         tokio::spawn(async move {
-            match do_refresh_without_lock(&inner).await {
+            match do_refresh_without_lock(&inner, &cached_title_count).await {
                 Ok(()) => {
                     generation.fetch_add(1, Ordering::AcqRel);
+                    base_generation.fetch_add(1, Ordering::AcqRel);
                 }
                 Err(e) => error!(error = %e, "titledb refresh failed"),
             }
@@ -526,9 +761,10 @@ impl TitleDb {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         let _refresh_guard = RefreshGuard(Arc::clone(&self.refreshing));
-        let result = do_refresh_without_lock(&self.inner).await;
+        let result = do_refresh_without_lock(&self.inner, &self.cached_title_count).await;
         if result.is_ok() {
             self.generation.fetch_add(1, Ordering::AcqRel);
+            self.base_generation.fetch_add(1, Ordering::AcqRel);
         }
         result
     }
@@ -545,36 +781,127 @@ impl TitleDb {
         self.inner.lock().await.last_refresh
     }
 
-    #[allow(clippy::significant_drop_tightening)] // SQLite statement borrows the connection guard through row iteration.
-    pub async fn records(&self) -> Vec<serde_json::Value> {
-        let guard = self.inner.lock().await;
-        let Ok(mut statement) =
-            guard.db.prepare("SELECT id,icon_url,banner_url,name,record FROM titles ORDER BY id")
-        else {
-            return Vec::new();
+    /// Cached normalized `TitleDB` records + O(1) index + contiguous search columns.
+    pub async fn cached_records(&self) -> TitleRecordCache {
+        let generation = self.base_generation();
+        let mut guard = self.inner.lock().await;
+        if let Some((cached_gen, cache)) = &guard.records_cache {
+            if *cached_gen == generation {
+                let res = cache.clone();
+                drop(guard);
+                return res;
+            }
+        }
+        let mut records = guard
+            .db
+            .prepare("SELECT id,icon_url,banner_url,name,record FROM titles ORDER BY id")
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], title_record)
+                    .ok()
+                    .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>())
+            })
+            .unwrap_or_default();
+        let mut index = HashMap::with_capacity(records.len());
+        let mut names = Vec::with_capacity(records.len());
+        let mut names_lower = FlatLowerStrings::with_capacity(records.len(), records.len() * 28);
+        let mut publishers = Vec::with_capacity(records.len());
+        let mut title_ids = Vec::with_capacity(records.len());
+        for (idx, record) in records.iter_mut().enumerate() {
+            normalize_cached_title_record(record);
+            let id = record.get("titleId").and_then(serde_json::Value::as_str).unwrap_or_default();
+            index.insert(id.to_owned(), idx);
+            title_ids.push(Box::<str>::from(id));
+            let name = record.get("name").and_then(serde_json::Value::as_str);
+            names_lower.push(name);
+            names.push(name.map(Box::<str>::from));
+            publishers.push(
+                record.get("publisher").and_then(serde_json::Value::as_str).map(Box::<str>::from),
+            );
+        }
+        let cache = TitleRecordCache {
+            records: Arc::new(records),
+            index: Arc::new(index),
+            names: Arc::new(names),
+            names_lower: Arc::new(names_lower),
+            publishers: Arc::new(publishers),
+            title_ids: Arc::new(title_ids),
         };
-        let Ok(rows) = statement.query_map([], title_record) else {
-            return Vec::new();
-        };
-        rows.filter_map(Result::ok).collect()
+        guard.records_cache = Some((generation, cache.clone()));
+        drop(guard);
+        cache
     }
 
-    #[allow(clippy::significant_drop_tightening)] // Prepared statement borrows the locked connection.
     pub async fn records_for_ids(
         &self,
         ids: &std::collections::BTreeSet<String>,
     ) -> Vec<serde_json::Value> {
-        let guard = self.inner.lock().await;
-        let Ok(mut statement) =
-            guard.db.prepare("SELECT id,icon_url,banner_url,name,record FROM titles WHERE id=?1")
-        else {
+        if ids.is_empty() {
             return Vec::new();
-        };
-        ids.iter().filter_map(|id| statement.query_row([id], title_record).ok()).collect()
+        }
+        let generation = self.base_generation();
+        let mut guard = self.inner.lock().await;
+        if let Some((cached_gen, cache)) = &guard.records_cache {
+            if *cached_gen == generation {
+                let out = ids
+                    .iter()
+                    .filter_map(|id| {
+                        cache.index.get(id).and_then(|&idx| cache.records.get(idx)).cloned()
+                    })
+                    .collect();
+                drop(guard);
+                return out;
+            }
+        }
+        if guard.record_id_cache.0 != generation {
+            guard.record_id_cache.0 = generation;
+            guard.record_id_cache.1.clear();
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        let mut missing = Vec::new();
+        for id in ids {
+            if let Some(cached) = guard.record_id_cache.1.get(id) {
+                if let Some(val) = cached {
+                    out.push(val.clone());
+                }
+            } else {
+                missing.push(id.clone());
+            }
+        }
+        if !missing.is_empty() {
+            let fetched = guard
+                .db
+                .prepare("SELECT id,icon_url,banner_url,name,record FROM titles WHERE id=?1")
+                .map(|mut statement| {
+                    missing
+                        .into_iter()
+                        .map(|id| {
+                            let val = statement.query_row([&id], title_record).ok();
+                            (id, val)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            for (id, val) in fetched {
+                if let Some(ref record) = val {
+                    out.push(record.clone());
+                }
+                if guard.record_id_cache.1.len() < 1024 {
+                    guard.record_id_cache.1.insert(id, val);
+                }
+            }
+        }
+        drop(guard);
+        out
+    }
+
+    pub fn entry_count_cached(&self) -> usize {
+        self.cached_title_count.load(Ordering::Acquire)
     }
 
     pub async fn entry_count(&self) -> usize {
-        title_count(&self.inner.lock().await.db)
+        let _ = self.inner.lock().await;
+        self.entry_count_cached()
     }
 
     pub async fn catalogue_ids(&self) -> std::collections::HashSet<String> {
@@ -603,6 +930,98 @@ impl TitleDb {
         self.generation.load(Ordering::Acquire)
     }
 
+    pub fn base_generation(&self) -> u64 {
+        self.base_generation.load(Ordering::Acquire)
+    }
+
+    /// Lightweight fingerprint of base `TitleDB` tables (excludes custom/extracted overrides).
+    pub async fn provider_fingerprint(&self) -> String {
+        let titles = self.entry_count_cached();
+        let guard = self.inner.lock().await;
+        let rev = guard
+            .db
+            .query_row("SELECT value FROM metadata WHERE key = 'provider_rev'", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "0".to_string());
+        let versions: i64 = guard
+            .db
+            .query_row("SELECT COUNT(*) FROM versions WHERE release_dates != '{}'", [], |row| {
+                row.get(0)
+            })
+            .unwrap_or(0);
+        let region = guard.config.region.clone();
+        let language = guard.config.language.clone();
+        drop(guard);
+        format!("v2:{region}:{language}:{titles}:{versions}:{rev}")
+    }
+
+    /// Minimal projection needed by `graph_sql` (`title_id -> name` and update release dates)
+    /// without deserializing full 220 MB JSON metadata blobs.
+    pub async fn provider_sync_data(
+        &self,
+    ) -> (Vec<(String, String)>, Vec<(String, String, String)>) {
+        let guard = self.inner.lock().await;
+        let names = guard
+            .db
+            .prepare("SELECT id, name FROM titles WHERE name IS NOT NULL")
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                    .ok()
+                    .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>())
+            })
+            .unwrap_or_default();
+        let mut dates = Vec::new();
+        if let Ok(mut stmt) = guard.db.prepare(
+            "SELECT v.title_id, v.release_dates FROM versions v \
+             INNER JOIN titles t ON t.id = v.title_id \
+             WHERE v.release_dates != '{}' AND length(v.title_id) = 16 AND v.title_id LIKE '%000'",
+        ) {
+            if let Ok(rows) =
+                stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            {
+                for (id, raw_dates) in rows.filter_map(Result::ok) {
+                    if let Ok(parsed) =
+                        serde_json::from_str::<std::collections::BTreeMap<u64, String>>(&raw_dates)
+                    {
+                        let update = format!("{}800", &id[..13]);
+                        for (version, date) in parsed {
+                            dates.push((update.clone(), version.to_string(), date));
+                        }
+                    }
+                }
+            }
+        }
+        drop(guard);
+        (names, dates)
+    }
+
+    /// Count unique catalogue IDs including extra override IDs without scanning `titles`.
+    pub async fn catalogue_count_with_overrides(&self, override_ids: &[String]) -> usize {
+        let base = self.entry_count_cached();
+        if override_ids.is_empty() {
+            return base;
+        }
+        let guard = self.inner.lock().await;
+        let mut extra = 0usize;
+        if let Ok(mut stmt) = guard.db.prepare("SELECT 1 FROM titles WHERE id = ?1") {
+            let mut seen = std::collections::HashSet::with_capacity(override_ids.len());
+            for id in override_ids {
+                if seen.insert(id.as_str())
+                    && stmt.query_row([id], |_| Ok(())).optional().ok().flatten().is_none()
+                {
+                    extra += 1;
+                }
+            }
+        }
+        drop(guard);
+        base + extra
+    }
+
     #[allow(clippy::significant_drop_tightening)] // SQLite statement borrows the connection guard through row iteration.
     async fn cnmts_for_base(&self, base_title_id: &str) -> Vec<TitleCnmtInfo> {
         let guard = self.inner.lock().await;
@@ -619,6 +1038,181 @@ impl TitleDb {
     }
 }
 
+fn merge_record_json(merged: &mut serde_json::Map<String, serde_json::Value>, raw: &str) {
+    if let Ok(record) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw) {
+        for (key, value) in record {
+            if !value.is_null() && value.as_str() != Some("") {
+                merged.insert(key, value);
+            }
+        }
+    }
+}
+
+fn lookup_with_stmts(
+    extracted_stmt: &mut rusqlite::Statement<'_>,
+    titles_stmt: &mut rusqlite::Statement<'_>,
+    custom_stmt: &mut rusqlite::Statement<'_>,
+    normalized: &str,
+) -> Option<TitleInfo> {
+    let mut merged = serde_json::Map::new();
+    // The tagged upstream schema orders sources custom > titledb > extract.
+    if let Ok(Some(raw)) =
+        extracted_stmt.query_row([normalized], |row| row.get::<_, String>(0)).optional()
+    {
+        merge_record_json(&mut merged, &raw);
+    }
+    if let Ok(Some((raw, icon, banner, name))) = titles_stmt
+        .query_row([normalized], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .optional()
+    {
+        merge_record_json(&mut merged, &raw);
+        for (key, value) in [("iconUrl", icon), ("bannerUrl", banner), ("name", name)] {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                merged.insert(key.into(), value.into());
+            }
+        }
+    }
+    if let Ok(Some(raw)) =
+        custom_stmt.query_row([normalized], |row| row.get::<_, String>(0)).optional()
+    {
+        merge_record_json(&mut merged, &raw);
+    }
+    (!merged.is_empty()).then(|| TitleInfo {
+        icon_url: merged.get("iconUrl").and_then(serde_json::Value::as_str).map(str::to_string),
+        banner_url: merged.get("bannerUrl").and_then(serde_json::Value::as_str).map(str::to_string),
+        name: merged.get("name").and_then(serde_json::Value::as_str).map(str::to_string),
+        record: merged,
+    })
+}
+
+fn lookup_one_locked(db: &Connection, normalized: &str) -> Option<TitleInfo> {
+    let mut extracted_stmt = db.prepare("SELECT record FROM extracted_titles WHERE id=?1").ok()?;
+    let mut titles_stmt =
+        db.prepare("SELECT record,icon_url,banner_url,name FROM titles WHERE id=?1").ok()?;
+    let mut custom_stmt = db.prepare("SELECT record FROM custom_titles WHERE id=?1").ok()?;
+    lookup_with_stmts(&mut extracted_stmt, &mut titles_stmt, &mut custom_stmt, normalized)
+}
+
+fn apply_summary_json(
+    icon_url: &mut Option<String>,
+    banner_url: &mut Option<String>,
+    name: &mut Option<String>,
+    has_any: &mut bool,
+    raw: &str,
+) {
+    if let Ok(record) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw) {
+        for (key, value) in &record {
+            if !value.is_null() && value.as_str() != Some("") {
+                *has_any = true;
+                if let Some(text) = value.as_str() {
+                    match key.as_str() {
+                        "iconUrl" => *icon_url = Some(text.to_owned()),
+                        "bannerUrl" => *banner_url = Some(text.to_owned()),
+                        "name" => *name = Some(text.to_owned()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn lookup_summary_with_stmts(
+    extracted_stmt: &mut rusqlite::Statement<'_>,
+    titles_stmt: &mut rusqlite::Statement<'_>,
+    custom_stmt: &mut rusqlite::Statement<'_>,
+    normalized: &str,
+) -> Option<TitleInfo> {
+    let mut icon_url = None;
+    let mut banner_url = None;
+    let mut name = None;
+    let mut has_any = false;
+    if let Ok(Some(raw)) =
+        extracted_stmt.query_row([normalized], |row| row.get::<_, String>(0)).optional()
+    {
+        apply_summary_json(&mut icon_url, &mut banner_url, &mut name, &mut has_any, &raw);
+    }
+    if let Ok(Some((icon, banner, title_name))) = titles_stmt
+        .query_row([normalized], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .optional()
+    {
+        if let Some(value) = icon.filter(|value| !value.is_empty()) {
+            icon_url = Some(value);
+            has_any = true;
+        }
+        if let Some(value) = banner.filter(|value| !value.is_empty()) {
+            banner_url = Some(value);
+            has_any = true;
+        }
+        if let Some(value) = title_name.filter(|value| !value.is_empty()) {
+            name = Some(value);
+            has_any = true;
+        }
+    }
+    if let Ok(Some(raw)) =
+        custom_stmt.query_row([normalized], |row| row.get::<_, String>(0)).optional()
+    {
+        apply_summary_json(&mut icon_url, &mut banner_url, &mut name, &mut has_any, &raw);
+    }
+    has_any.then(|| TitleInfo { icon_url, banner_url, name, record: serde_json::Map::new() })
+}
+
+fn lookup_summary_one_locked(db: &Connection, normalized: &str) -> Option<TitleInfo> {
+    let mut extracted_stmt = db.prepare("SELECT record FROM extracted_titles WHERE id=?1").ok()?;
+    let mut titles_stmt =
+        db.prepare("SELECT icon_url,banner_url,name FROM titles WHERE id=?1").ok()?;
+    let mut custom_stmt = db.prepare("SELECT record FROM custom_titles WHERE id=?1").ok()?;
+    lookup_summary_with_stmts(&mut extracted_stmt, &mut titles_stmt, &mut custom_stmt, normalized)
+}
+
+fn normalize_cached_title_record(title: &mut serde_json::Value) {
+    let Some(map) = title.as_object_mut() else {
+        return;
+    };
+    map.insert("_catalogue".to_owned(), serde_json::Value::Bool(true));
+    map.insert("ownership".to_owned(), serde_json::Value::Null);
+    for key in [
+        "releaseDate",
+        "isDemo",
+        "nsuId",
+        "numberOfPlayers",
+        "parentId",
+        "rank",
+        "rating",
+        "size",
+        "version",
+    ] {
+        if let Some(val) = map.get_mut(key) {
+            if !val.is_null() && !val.is_string() {
+                *val = serde_json::Value::String(val.to_string());
+            }
+        }
+    }
+    for key in ["category", "ratingContent", "regions", "languages", "screenshots", "ids"] {
+        if let Some(val) = map.get_mut(key) {
+            if let Some(raw) = val.as_str() {
+                *val = serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .filter(serde_json::Value::is_array)
+                    .unwrap_or(serde_json::Value::Null);
+            }
+        }
+    }
+}
+
 fn send_progress(tx: Option<&broadcast::Sender<String>>, msg: &str) {
     if let Some(tx) = tx {
         let _ = tx.send(msg.to_string());
@@ -628,7 +1222,10 @@ fn send_progress(tx: Option<&broadcast::Sender<String>>, msg: &str) {
 /// Fetch and merge `TitleDB` data without holding the lock, then apply in a short write.
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::cognitive_complexity)]
-async fn do_refresh_without_lock(inner: &Mutex<TitleDbInner>) -> Result<(), TitleDbError> {
+async fn do_refresh_without_lock(
+    inner: &Mutex<TitleDbInner>,
+    cached_title_count: &AtomicUsize,
+) -> Result<(), TitleDbError> {
     let (enabled, region, lang, url_override, data_dir, progress_tx) = {
         let guard = inner.lock().await;
         if !guard.config.enabled {
@@ -705,6 +1302,9 @@ async fn do_refresh_without_lock(inner: &Mutex<TitleDbInner>) -> Result<(), Titl
                         let mut guard = inner.lock().await;
                         replace_titles(&mut guard.db, &loaded)?;
                         guard.last_refresh = Some(std::time::Instant::now());
+                        guard.records_cache = None;
+                        drop(guard);
+                        cached_title_count.store(count, Ordering::Release);
                     }
                     send_progress(
                         progress_tx.as_ref(),
@@ -738,6 +1338,9 @@ async fn do_refresh_without_lock(inner: &Mutex<TitleDbInner>) -> Result<(), Titl
             replace_titles(&mut guard.db, &merged)?;
             set_database_config(&guard.db, &guard.config)?;
             guard.last_refresh = Some(std::time::Instant::now());
+            guard.records_cache = None;
+            drop(guard);
+            cached_title_count.store(count, Ordering::Release);
         }
         send_progress(
             progress_tx.as_ref(),
@@ -1106,7 +1709,8 @@ async fn fetch_zstd_text(url: &str) -> Result<Option<String>, TitleDbError> {
     }
     let bytes = read_response_bounded(response.error_for_status()?, MAX_TITLEDB_BYTES).await?;
     tokio::task::spawn_blocking(move || {
-        let decoder = zstd::stream::Decoder::new(bytes.as_slice())?;
+        let decoder = structured_zstd::decoding::StreamingDecoder::new(bytes.as_slice())
+            .map_err(std::io::Error::other)?;
         let mut output = Vec::new();
         decoder.take(MAX_TITLEDB_BYTES as u64 + 1).read_to_end(&mut output)?;
         if output.len() > MAX_TITLEDB_BYTES {
@@ -1754,6 +2358,10 @@ fn replace_titles(
             ])?;
         }
     }
+    transaction.execute(
+        "INSERT OR REPLACE INTO metadata (key, value) VALUES ('provider_rev', ?1)",
+        [uuid::Uuid::new_v4().to_string()],
+    )?;
     transaction.commit()?;
     Ok(())
 }
@@ -1811,6 +2419,10 @@ fn replace_artifacts(
             insert.execute(params![region, serde_json::to_string(languages)?])?;
         }
     }
+    transaction.execute(
+        "INSERT OR REPLACE INTO metadata (key, value) VALUES ('provider_rev', ?1)",
+        [uuid::Uuid::new_v4().to_string()],
+    )?;
     transaction.commit()?;
     Ok(())
 }
@@ -1951,7 +2563,10 @@ mod tests {
     #[tokio::test]
     async fn compressed_release_loads_titles_and_rejects_truncated_frames() -> anyhow::Result<()> {
         let json = br#"{"010067E01198A000":{"id":"010067E01198A000","name":"Biped","iconUrl":"https://example.test/biped.jpg"}}"#;
-        let encoded = zstd::stream::encode_all(&json[..], 1)?;
+        let encoded = structured_zstd::encoding::compress_to_vec(
+            &json[..],
+            structured_zstd::encoding::CompressionLevel::from_level(1),
+        );
         let mut truncated = encoded.clone();
         truncated.pop();
         let app = axum::Router::new()

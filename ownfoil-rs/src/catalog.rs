@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use serde::Serialize;
@@ -72,7 +72,7 @@ pub struct TitleVersions {
 /// Sorted index of content files with lookup by title ID.
 #[derive(Debug, Clone)]
 pub struct Catalog {
-    files: Vec<ContentFile>,
+    files: Arc<Vec<ContentFile>>,
     titles: BTreeMap<String, Vec<usize>>,
 }
 
@@ -109,11 +109,15 @@ impl Catalog {
             }
         }
 
-        Self { files, titles }
+        Self { files: Arc::new(files), titles }
     }
 
     pub fn files(&self) -> &[ContentFile] {
         &self.files
+    }
+
+    pub fn files_arc(&self) -> Arc<Vec<ContentFile>> {
+        Arc::clone(&self.files)
     }
 
     pub fn files_by_kind(&self, kind: ContentKind) -> Vec<&ContentFile> {

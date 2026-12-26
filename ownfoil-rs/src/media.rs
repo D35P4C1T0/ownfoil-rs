@@ -77,25 +77,33 @@ fn decode(bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
     reader.limits(limits);
     Ok(reader.decode()?)
 }
-fn render(
+fn render_step(
     image: &image::DynamicImage,
     kind: &str,
     size: &str,
     format: image::ImageFormat,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<(image::DynamicImage, Vec<u8>)> {
     let (w, h) = fit(image.width(), image.height(), kind, size);
-    let resized = image.resize_exact(w, h, image::imageops::FilterType::Lanczos3);
+    let resized = if w == image.width() && h == image.height() {
+        image.clone()
+    } else {
+        image.resize_exact(w, h, image::imageops::FilterType::Triangle)
+    };
     let mut bytes = Vec::new();
     if format == image::ImageFormat::Jpeg {
-        image::codecs::jpeg::JpegEncoder::new_with_quality(
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
             &mut bytes,
             if size == "thumb" { 90 } else { 85 },
-        )
-        .encode_image(&resized.to_rgb8())?;
+        );
+        if let Some(rgb) = resized.as_rgb8() {
+            encoder.encode_image(rgb)?;
+        } else {
+            encoder.encode_image(&resized.to_rgb8())?;
+        }
     } else {
         resized.write_to(&mut Cursor::new(&mut bytes), format)?;
     }
-    Ok(bytes)
+    Ok((resized, bytes))
 }
 async fn write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let parent = path.parent().context("Media path missing parent")?;
@@ -121,21 +129,31 @@ pub async fn ingest(
     if !KINDS.contains(&kind) {
         bail!("Invalid artwork kind")
     }
-    let _guard = INGESTION.lock().await;
     let bytes = bytes.to_vec();
     let render_kind = kind.to_owned();
     let (width, height, original, renditions) =
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let format = image::guess_format(&bytes)?;
-            let image = decode(&bytes)?;
-            let (width, height) = image.dimensions();
-            let renditions = ["thumb", "client", "screen"]
-                .into_iter()
-                .map(|size| Ok((size, render(&image, &render_kind, size, format)?)))
-                .collect::<anyhow::Result<Vec<_>>>()?;
+            let mut current = decode(&bytes)?;
+            let (width, height) = current.dimensions();
+            // Downscale progressively from largest to smallest rendition.
+            let mut renditions = Vec::with_capacity(3);
+            for size in ["screen", "client", "thumb"] {
+                if size == "screen"
+                    && format == image::ImageFormat::Jpeg
+                    && fit(width, height, &render_kind, size) == (width, height)
+                {
+                    renditions.push((size, bytes.clone()));
+                    continue;
+                }
+                let (resized, encoded) = render_step(&current, &render_kind, size, format)?;
+                current = resized;
+                renditions.push((size, encoded));
+            }
             Ok((width, height, bytes, renditions))
         })
         .await??;
+    let _guard = INGESTION.lock().await;
     let filename = format!("{}.jpg", source_hash(source));
     let root = state.data_dir.join("media").join(kind);
     write(&root.join("original").join(&filename), &original).await?;
@@ -165,88 +183,112 @@ pub async fn attach(storage: &Storage, title: &mut Value) -> anyhow::Result<()> 
     attach_many(storage, std::slice::from_mut(title)).await
 }
 
-pub async fn attach_many(storage: &Storage, titles: &mut [Value]) -> anyhow::Result<()> {
+pub type MediaCatalog = (
+    std::collections::HashMap<String, Vec<Value>>,
+    std::collections::HashMap<(String, String), (u32, u32)>,
+);
+
+pub fn load_slots_and_assets_conn(
+    conn: &rusqlite::Connection,
+    scope_json: Option<&str>,
+) -> rusqlite::Result<MediaCatalog> {
     use std::collections::HashMap;
+    let sql = if scope_json.is_some() {
+        "SELECT title_id,kind,position,source,filename,width,height FROM media_slots WHERE title_id IN (SELECT value FROM json_each(?1)) ORDER BY title_id,kind,position"
+    } else {
+        "SELECT title_id,kind,position,source,filename,width,height FROM media_slots ORDER BY title_id,kind,position"
+    };
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut by_title = HashMap::<String, Vec<Value>>::new();
+    let rows = stmt.query_map(rusqlite::params_from_iter(scope_json), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            json!({
+                "kind": r.get::<_, String>(1)?,
+                "position": r.get::<_, i64>(2)?,
+                "source": r.get::<_, String>(3)?,
+                "filename": r.get::<_, String>(4)?,
+                "width": r.get::<_, u32>(5)?,
+                "height": r.get::<_, u32>(6)?,
+            }),
+        ))
+    })?;
+    for row in rows {
+        let (title_id, slot) = row?;
+        by_title.entry(title_id).or_default().push(slot);
+    }
+    let mut stmt = conn.prepare_cached("SELECT kind,filename,width,height FROM media_assets")?;
+    let mut assets = HashMap::<(String, String), (u32, u32)>::new();
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+            (r.get::<_, u32>(2)?, r.get::<_, u32>(3)?),
+        ))
+    })?;
+    for row in rows {
+        let (key, dims) = row?;
+        assets.insert(key, dims);
+    }
+    Ok((by_title, assets))
+}
+
+#[cfg(test)]
+pub async fn load_slots_and_assets(storage: &Storage) -> anyhow::Result<MediaCatalog> {
+    Ok(storage.with_connection(|conn| Ok(load_slots_and_assets_conn(conn, None)?)).await?)
+}
+
+pub fn apply_media(
+    title: &mut Value,
+    slots: Option<Vec<Value>>,
+    assets: &std::collections::HashMap<(String, String), (u32, u32)>,
+) {
+    let mut slots = slots.unwrap_or_default();
+    for kind in KINDS {
+        let count = if *kind == "screenshot" {
+            title["screenshots"].as_array().map_or(0, Vec::len)
+        } else {
+            1
+        };
+        for position in 0..count {
+            let Some(url) =
+                source(title, kind, position).filter(|url| url.starts_with("/api/media/"))
+            else {
+                continue;
+            };
+            let Some(filename) = url.rsplit('/').next().filter(|name| {
+                name.len() == 68
+                    && name.strip_suffix(".jpg").is_some()
+                    && name.as_bytes().iter().take(64).all(u8::is_ascii_hexdigit)
+            }) else {
+                continue;
+            };
+            if let Some(&(width, height)) = assets.get(&((*kind).to_string(), filename.to_string()))
+            {
+                slots.retain(|slot| slot["kind"] != *kind || slot["position"] != position);
+                slots.push(json!({
+                    "kind": kind,
+                    "position": position,
+                    "source": url,
+                    "filename": filename,
+                    "width": width,
+                    "height": height,
+                }));
+            }
+        }
+    }
+    title["_media"] = json!(slots);
+}
+
+#[cfg(test)]
+pub async fn attach_many(storage: &Storage, titles: &mut [Value]) -> anyhow::Result<()> {
     if titles.is_empty() {
         return Ok(());
     }
-    let (mut slots_by_title, assets) = storage
-        .with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT title_id,kind,position,source,filename,width,height FROM media_slots ORDER BY title_id,kind,position",
-            )?;
-            let mut by_title = HashMap::<String, Vec<Value>>::new();
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    json!({
-                        "kind": r.get::<_, String>(1)?,
-                        "position": r.get::<_, i64>(2)?,
-                        "source": r.get::<_, String>(3)?,
-                        "filename": r.get::<_, String>(4)?,
-                        "width": r.get::<_, u32>(5)?,
-                        "height": r.get::<_, u32>(6)?,
-                    }),
-                ))
-            })?;
-            for row in rows {
-                let (title_id, slot) = row?;
-                by_title.entry(title_id).or_default().push(slot);
-            }
-            let mut stmt = conn.prepare("SELECT kind,filename,width,height FROM media_assets")?;
-            let mut assets = HashMap::<(String, String), (u32, u32)>::new();
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
-                    (r.get::<_, u32>(2)?, r.get::<_, u32>(3)?),
-                ))
-            })?;
-            for row in rows {
-                let (key, dims) = row?;
-                assets.insert(key, dims);
-            }
-            Ok((by_title, assets))
-        })
-        .await?;
+    let (mut slots_by_title, assets) = load_slots_and_assets(storage).await?;
 
     for title in titles {
         let id = title["titleId"].as_str().unwrap_or_default().to_ascii_uppercase();
-        let mut slots = slots_by_title.remove(&id).unwrap_or_default();
-        for kind in KINDS {
-            let count = if *kind == "screenshot" {
-                title["screenshots"].as_array().map_or(0, Vec::len)
-            } else {
-                1
-            };
-            for position in 0..count {
-                let Some(url) =
-                    source(title, kind, position).filter(|url| url.starts_with("/api/media/"))
-                else {
-                    continue;
-                };
-                let Some(filename) = url.rsplit('/').next().filter(|name| {
-                    name.len() == 68
-                        && name.strip_suffix(".jpg").is_some()
-                        && name.as_bytes().iter().take(64).all(u8::is_ascii_hexdigit)
-                }) else {
-                    continue;
-                };
-                if let Some(&(width, height)) =
-                    assets.get(&((*kind).to_string(), filename.to_string()))
-                {
-                    slots.retain(|slot| slot["kind"] != *kind || slot["position"] != position);
-                    slots.push(json!({
-                        "kind": kind,
-                        "position": position,
-                        "source": url,
-                        "filename": filename,
-                        "width": width,
-                        "height": height,
-                    }));
-                }
-            }
-        }
-        title["_media"] = json!(slots);
+        apply_media(title, slots_by_title.remove(&id), &assets);
     }
     Ok(())
 }
@@ -382,7 +424,7 @@ mod tests {
     #[test]
     fn jpeg_renditions_preserve_full_chroma() -> anyhow::Result<()> {
         let image = image::DynamicImage::new_rgb8(512, 512);
-        let bytes = render(&image, "icon", "client", image::ImageFormat::Jpeg)?;
+        let (_, bytes) = render_step(&image, "icon", "client", image::ImageFormat::Jpeg)?;
         let marker = bytes
             .windows(2)
             .position(|pair| pair == [0xff, 0xc0])

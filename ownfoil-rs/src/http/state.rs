@@ -47,6 +47,8 @@ impl SessionStore {
     }
 }
 
+pub type ShopSectionsCacheEntry = (u64, bytes::Bytes, Option<bytes::Bytes>);
+
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub catalog: Arc<RwLock<Catalog>>,
@@ -61,7 +63,8 @@ pub struct AppState {
     pub insecure_admin_cookie: bool,
     pub sessions: SessionStore,
     pub titledb: TitleDb,
-    pub titles_cache: Arc<RwLock<Option<(u64, serde_json::Value)>>>,
+    pub titles_cache: Arc<RwLock<Option<(u64, bytes::Bytes)>>>,
+    pub shop_sections_cache: Arc<RwLock<Vec<ShopSectionsCacheEntry>>>,
     pub data_dir: PathBuf,
     pub titledb_progress_tx: broadcast::Sender<String>,
 }
