@@ -9,11 +9,11 @@
 <body>
   <main class="shell">
     <header class="header">
-      <div><h1>Client setup</h1><p>Connection details for supported clients.</p></div>
+      <h1>Client setup</h1>
       <nav class="nav" aria-label="Main navigation"><a href="/admin">Library</a><a href="/setup" aria-current="page">Setup</a><a href="/admin/settings">Settings</a><a href="/admin/tasks">Tasks</a><a href="/admin/stats">Stats</a><label class="sr-only" for="theme">Color theme</label><select id="theme" class="theme" data-theme-picker><option value="dark">Dark</option><option value="light">Light</option><option value="ownfoil">Ownfoil</option></select><a href="/admin/logout">Logout</a></nav>
     </header>
     <section class="panel">
-      <div role="group" aria-label="Connection location"><button id="local" aria-pressed="true">Local network</button><button id="remote" aria-pressed="false">Remote access</button></div><p id="connection-note"></p><p>Use these addresses in your client. Add <code>/base</code>, <code>/update</code>, <code>/dlc</code>, or <code>/multi</code> to filter content.</p>
+      <div role="group" aria-label="Connection location"><button id="local" aria-pressed="true">Local network</button><button id="remote" aria-pressed="false">Remote access</button></div><p id="connection-note"></p><p>Add <code>/base</code>, <code>/update</code>, <code>/dlc</code>, or <code>/multi</code> to filter content.</p>
     </section>
     <div id="clients" class="client-grid" aria-live="polite"><p class="loading">Loading client settings…</p></div>
     <div id="setup-error" class="notice error" role="alert" hidden>Couldn’t load client settings. Try refreshing the page.</div>
@@ -35,13 +35,14 @@
       }
       document.querySelector('#local').onclick=()=>choose(false);
       document.querySelector('#remote').onclick=()=>choose(true);
+      const clientNames={tinfoil:'Tinfoil',cyberfoil:'CyberFoil',sphaira:'Sphaira'};
       for(const [name,enabled] of Object.entries(settings.clients)){
         const section=document.createElement('section');
         section.className=`panel client${enabled?'':' disabled'}`;
         const title=document.createElement('h2');
         const status=document.createElement('p');
         const url=document.createElement('code');
-        title.textContent=name;
+        title.textContent=clientNames[name]||name;
         status.className='muted';
         status.textContent=enabled?'Enabled':'Disabled';
         url.textContent=address;
@@ -54,7 +55,7 @@
         root.append(section);
       }
       choose(false);
-    }).catch(()=>document.querySelector('#setup-error').hidden=false);
+    }).catch(()=>{document.querySelector('#clients').textContent='';document.querySelector('#setup-error').hidden=false;});
   </script>
 </body>
 </html>

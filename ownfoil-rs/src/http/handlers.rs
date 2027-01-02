@@ -300,7 +300,7 @@ async fn admin_page(state: &AppState, admin: bool) -> Response {
                 for library in libraries.into_iter().filter(|l| l.unavailable_since.is_some()) {
                     let _ = write!(
                         notices,
-                        r#"<p role="status">Unavailable — {}. Files and verification results are retained.</p>"#,
+                        r#"<p class="notice error" role="status">Library unavailable: {}. Files and verification results are retained.</p>"#,
                         html_escape(&library.path)
                     );
                 }
